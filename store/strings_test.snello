@@ -1,0 +1,168 @@
+// Copyright (c) 2026 Arsene Gandote
+// Use of this source code is governed by the MIT License
+// that can be found in the LICENSE file.
+
+package store
+
+import (
+	"expect"
+	"time"
+)
+
+// The largest and the least 64-bit integers, as Increment's tests write
+// them.
+const largest i64 = 9223372036854775807
+const least i64 = -9223372036854775808
+
+// Get appends the value of a key that is there, and reports a missing
+// one.
+func TestGet() {
+	keys := New(4)
+	_ = expect.IsOk(keys.Set("k".Bytes(), "value".Bytes(), SetOptions{}))
+
+	got := "before:".Bytes().Clone()
+	expect.True(expect.IsOk(keys.Get("k".Bytes(), func(value ref []byte) { got.Extend(value) })))
+	expect.EqualText(got.Text(), "before:value")
+
+	called := false
+	expect.False(expect.IsOk(keys.Get("missing".Bytes(), func(value ref []byte) { called = true })))
+	expect.False(called)
+}
+
+// Set writes as its condition says, and reports whether it wrote.
+func TestSetConditions() {
+	keys := New(4)
+
+	expect.False(expect.IsOk(keys.Set("k".Bytes(), "v".Bytes(), SetOptions{When: IfPresent})).Written)
+	expect.False(keys.Exists("k".Bytes()))
+
+	expect.True(expect.IsOk(keys.Set("k".Bytes(), "first".Bytes(), SetOptions{When: IfAbsent})).Written)
+	expect.False(expect.IsOk(keys.Set("k".Bytes(), "second".Bytes(), SetOptions{When: IfAbsent})).Written)
+	expect.True(expect.IsOk(keys.Set("k".Bytes(), "third".Bytes(), SetOptions{When: IfPresent})).Written)
+
+	expect.EqualText(valueOf(ref keys, "k").Text(), "third")
+}
+
+// Set returns the old value when asked, written or not.
+func TestSetPrevious() {
+	keys := New(4)
+
+	first := expect.IsOk(keys.Set("k".Bytes(), "one".Bytes(), SetOptions{Previous: true}))
+	expect.True(first.Old.IsNone())
+
+	second := expect.IsOk(keys.Set("k".Bytes(), "two".Bytes(), SetOptions{When: IfAbsent, Previous: true}))
+	expect.False(second.Written)
+	expect.EqualText(expect.IsSome(second.Old).Text(), "one")
+}
+
+// Set gives a key the expiry its options say: none, a new one, or the
+// one it had.
+func TestSetExpiry() {
+	keys := New(4)
+
+	_ = expect.IsOk(keys.Set("k".Bytes(), "v".Bytes(), SetOptions{Expiry: After(time.Hour)}))
+	expect.True(isLeft(keys.Remaining("k".Bytes())))
+
+	_ = expect.IsOk(keys.Set("k".Bytes(), "v".Bytes(), SetOptions{Expiry: Keep}))
+	expect.True(isLeft(keys.Remaining("k".Bytes())))
+
+	_ = expect.IsOk(keys.Set("k".Bytes(), "v".Bytes(), SetOptions{}))
+	expect.True(keys.Remaining("k".Bytes()) == Forever)
+
+	_ = expect.IsOk(keys.Set("short".Bytes(), "v".Bytes(), SetOptions{Expiry: After(shortLife)}))
+	time.Sleep(outlive)
+	expect.False(keys.Exists("short".Bytes()))
+}
+
+// A value written over a buffer not much larger reuses it, and one much
+// smaller is given a buffer of its own.
+func TestOverwrite() {
+	e := entry{value: text("abcdef".Bytes().Clone()), deadline: noDeadline}
+
+	e.overwrite("xyz".Bytes())
+	expect.EqualText(expect.IsOk(e.value.text()).Text(), "xyz")
+
+	large := make([]byte, 1000)
+	e.overwrite(ref large)
+	e.overwrite("small".Bytes())
+	expect.True(cap(expect.IsOk(e.value.text())) < len(large))
+}
+
+// GetDelete returns the value and takes the key out.
+func TestGetDelete() {
+	keys := New(4)
+	_ = expect.IsOk(keys.Set("k".Bytes(), "v".Bytes(), SetOptions{}))
+
+	got := expect.IsSome(expect.IsOk(keys.GetDelete("k".Bytes())))
+	expect.EqualText(got.Text(), "v")
+	expect.False(keys.Exists("k".Bytes()))
+
+	expect.True(expect.IsOk(keys.GetDelete("k".Bytes())).IsNone())
+}
+
+// Append adds to a string, or sets a missing one, and returns the new
+// length; Length reads it.
+func TestAppendAndLength() {
+	keys := New(4)
+
+	expect.Equal(ref expect.IsOk(keys.Append("k".Bytes(), "ab".Bytes())), ref 2)
+	expect.Equal(ref expect.IsOk(keys.Append("k".Bytes(), "cde".Bytes())), ref 5)
+	expect.EqualText(valueOf(ref keys, "k").Text(), "abcde")
+
+	expect.Equal(ref expect.IsOk(keys.Length("k".Bytes())), ref 5)
+	expect.Equal(ref expect.IsOk(keys.Length("missing".Bytes())), ref 0)
+}
+
+// Increment adds to an integer, a missing key holding 0, keeps the
+// key's expiry, and refuses what is no integer and a sum out of range.
+func TestIncrement() {
+	keys := New(4)
+
+	expect.Equal(ref expect.IsOk(keys.Increment("n".Bytes(), 5)), ref i64(5))
+	expect.Equal(ref expect.IsOk(keys.Increment("n".Bytes(), -7)), ref i64(-2))
+	expect.EqualText(valueOf(ref keys, "n").Text(), "-2")
+
+	expect.True(keys.Expire("n".Bytes(), time.Hour, ExpireOptions{}))
+	_ = expect.IsOk(keys.Increment("n".Bytes(), 1))
+	expect.True(isLeft(keys.Remaining("n".Bytes())))
+
+	_ = expect.IsOk(keys.Set("word".Bytes(), "ten".Bytes(), SetOptions{}))
+	expect.True(expect.IsErr(keys.Increment("word".Bytes(), 1)) == NotInteger)
+
+	_ = expect.IsOk(keys.Set("top".Bytes(), "9223372036854775807".Bytes(), SetOptions{}))
+	expect.True(expect.IsErr(keys.Increment("top".Bytes(), 1)) == Overflow)
+	expect.Equal(ref expect.IsOk(keys.Increment("top".Bytes(), -1)), ref largest-1)
+
+	_ = expect.IsOk(keys.Set("bottom".Bytes(), "-9223372036854775808".Bytes(), SetOptions{}))
+	expect.True(expect.IsErr(keys.Increment("bottom".Bytes(), -1)) == Overflow)
+	expect.Equal(ref expect.IsOk(keys.Increment("bottom".Bytes(), 0)), ref least)
+}
+
+// ParseInteger reads an integer as Redis reads one, and nothing else.
+func TestParseInteger() {
+	expect.Equal(ref expect.IsSome(ParseInteger("0".Bytes())), ref i64(0))
+	expect.Equal(ref expect.IsSome(ParseInteger("42".Bytes())), ref i64(42))
+	expect.Equal(ref expect.IsSome(ParseInteger("-42".Bytes())), ref i64(-42))
+	expect.Equal(ref expect.IsSome(ParseInteger("9223372036854775807".Bytes())), ref largest)
+	expect.Equal(ref expect.IsSome(ParseInteger("-9223372036854775808".Bytes())), ref least)
+
+	for _, refused := range []string{"", "-", "+1", "01", "-0", " 1", "1 ", "1a", "9223372036854775808", "-9223372036854775809"} {
+		expect.True(ParseInteger(refused.Bytes()).IsNone())
+	}
+}
+
+// valueOf returns the value of a key that is there.
+func valueOf(keys ref Store, key ref string) []byte {
+	got := []byte{}
+	expect.True(expect.IsOk(keys.Get(key.Bytes(), func(value ref []byte) { got.Extend(value) })))
+
+	return got
+}
+
+// isLeft reports whether a lifetime is a time left.
+func isLeft(lifetime Lifetime) bool {
+	return match lifetime {
+		Left(_) => true,
+		_ => false,
+	}
+}

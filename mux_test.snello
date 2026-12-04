@@ -1,0 +1,67 @@
+// Copyright (c) 2026 Arsene Gandote
+// Use of this source code is governed by the MIT License
+// that can be found in the LICENSE file.
+
+package larder
+
+import (
+	"expect"
+	"strings"
+	"sync"
+)
+
+// A ServeMux serves each command by the handler registered for its name,
+// without case, refuses a second registration, and answers a command
+// no handler is registered for.
+func TestServeMux() {
+	mux := NewServeMux<()>()
+	_ = expect.IsOk(mux.HandleFunc("ping", pong))
+	expect.True(expect.IsErr(mux.HandleFunc("PING", pong)).Kind() == Registration)
+	expect.True(expect.IsErr(mux.HandleFunc("", pong)).Kind() == Registration)
+
+	server := NewServer<ServeMux<()>, ()>(testAddress, mux)
+	served := sync.NewWaitGroup()
+	served.Spawn(serveMux, server.Clone())
+	waitListening(ref server)
+
+	client := dialServer(ref server)
+	send(mut client, "PiNg\r\nNOSUCH a b\r\n")
+	expect.EqualSlice(ref readReplies(mut client, 2), ref []string{"+PONG\r\n", "-ERR unknown command 'NOSUCH', with args beginning with: 'a' 'b' \r\n"})
+	_ = expect.IsOk(server.Close())
+	served.Wait()
+}
+
+// pong answers PONG.
+func pong(conn mut Conn<()>, cmd ref Command) {
+	conn.WriteString("PONG")
+}
+
+// serveMux serves a ServeMux's server until it is closed.
+func serveMux(server Server<ServeMux<()>, ()>) {
+	_ = server.ListenAndServe()
+}
+
+// The unknown command's message cuts a long name at 128 bytes, and its
+// arguments once they reach 128 bytes, the last one cut to fit.
+func TestUnknownCommandMessage() {
+	long := strings.Repeat("x", 200) ?? ""
+	raw := "*3\r\n$200\r\n" + long + "\r\n$125\r\n" + long[0:125] + "\r\n$5\r\nyyyyy\r\n"
+	parsed := expect.IsOk(Parse(raw.Bytes()))
+
+	message := []byte{}
+	appendUnknownCommand(mut message, ref parsed.Command())
+
+	want := "ERR unknown command '" + long[0:128] + "', with args beginning with: '" + long[0:125] + "' "
+	expect.EqualText(message.Text(), ref want)
+
+	second := "*3\r\n$3\r\nFOO\r\n$10\r\naaaaaaaaaa\r\n$200\r\n" + long + "\r\n"
+	cut := expect.IsOk(Parse(second.Bytes()))
+	partial := []byte{}
+	appendUnknownCommand(mut partial, ref cut.Command())
+	expect.EqualText(partial.Text(), ref ("ERR unknown command 'FOO', with args beginning with: 'aaaaaaaaaa' '" + long[0:115] + "' "))
+
+	none := expect.IsOk(Parse("FOO\r\n".Bytes()))
+	bare := []byte{}
+	appendUnknownCommand(mut bare, ref none.Command())
+	expect.EqualText(bare.Text(), "ERR unknown command 'FOO', with args beginning with: ")
+}

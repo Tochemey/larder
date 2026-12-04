@@ -1,0 +1,103 @@
+// Copyright (c) 2026 Arsene Gandote
+// Use of this source code is governed by the MIT License
+// that can be found in the LICENSE file.
+
+package main
+
+import "expect"
+
+// DEL and EXISTS count their keys, a key named twice counted twice by
+// EXISTS.
+func TestDeleteAndExists() {
+	t := open()
+
+	expect.EqualText(ref t.ask("MSET a 1 b 2"), "+OK\r\n")
+	expect.EqualText(ref t.ask("EXISTS a a b c"), ":3\r\n")
+	expect.EqualText(ref t.ask("DEL a b c"), ":2\r\n")
+	expect.EqualText(ref t.ask("EXISTS a"), ":0\r\n")
+
+	t.end()
+}
+
+// EXPIRE, PEXPIRE, TTL, PTTL and PERSIST.
+func TestExpiry() {
+	t := open()
+
+	expect.EqualText(ref t.ask("TTL k"), ":-2\r\n")
+	expect.EqualText(ref t.ask("EXPIRE k 10"), ":0\r\n")
+
+	expect.EqualText(ref t.ask("SET k v"), "+OK\r\n")
+	expect.EqualText(ref t.ask("TTL k"), ":-1\r\n")
+	expect.EqualText(ref t.ask("EXPIRE k 10"), ":1\r\n")
+	expect.EqualText(ref t.ask("TTL k"), ":10\r\n")
+
+	expect.EqualText(ref t.ask("PEXPIRE k 100000"), ":1\r\n")
+	left := t.ask("PTTL k")
+	expect.True(left == ":100000\r\n" || left == ":99999\r\n")
+
+	expect.EqualText(ref t.ask("PERSIST k"), ":1\r\n")
+	expect.EqualText(ref t.ask("PERSIST k"), ":0\r\n")
+	expect.EqualText(ref t.ask("PTTL k"), ":-1\r\n")
+
+	expect.EqualText(ref t.ask("EXPIRE k ten"), "-ERR value is not an integer or out of range\r\n")
+	expect.EqualText(ref t.ask("EXPIRE k 9223372036854775807"), "-ERR invalid expire time in 'expire' command\r\n")
+	expect.EqualText(ref t.ask("EXPIRE k -1"), ":1\r\n")
+	expect.EqualText(ref t.ask("EXISTS k"), ":0\r\n")
+
+	t.end()
+}
+
+// TYPE, DBSIZE and FLUSHALL.
+func TestKeyspace() {
+	t := open()
+
+	expect.EqualText(ref t.ask("TYPE k"), "+none\r\n")
+	expect.EqualText(ref t.ask("SET k v"), "+OK\r\n")
+	expect.EqualText(ref t.ask("TYPE k"), "+string\r\n")
+	expect.EqualText(ref t.ask("DBSIZE"), ":1\r\n")
+
+	expect.EqualText(ref t.ask("FLUSHALL NOW"), "-ERR syntax error\r\n")
+	expect.EqualText(ref t.ask("FLUSHALL ASYNC"), "+OK\r\n")
+	expect.EqualText(ref t.ask("DBSIZE"), ":0\r\n")
+
+	t.end()
+}
+
+// EXPIRE's options, as Redis reads them: NX, XX, GT and LT, the ones
+// that cannot go together refused, and any other word unsupported.
+func TestExpireOptions() {
+	t := open()
+
+	expect.EqualText(ref t.ask("SET k v"), "+OK\r\n")
+	expect.EqualText(ref t.ask("EXPIRE k 100 XX"), ":0\r\n")
+	expect.EqualText(ref t.ask("EXPIRE k 100 GT"), ":0\r\n")
+	expect.EqualText(ref t.ask("EXPIRE k 100 NX"), ":1\r\n")
+	expect.EqualText(ref t.ask("EXPIRE k 200 NX"), ":0\r\n")
+	expect.EqualText(ref t.ask("EXPIRE k 200 GT"), ":1\r\n")
+	expect.EqualText(ref t.ask("EXPIRE k 300 LT"), ":0\r\n")
+	expect.EqualText(ref t.ask("EXPIRE k 50 XX LT"), ":1\r\n")
+	expect.EqualText(ref t.ask("TTL k"), ":50\r\n")
+
+	expect.EqualText(ref t.ask("EXPIRE k 10 NX XX"), "-ERR NX and XX, GT or LT options at the same time are not compatible\r\n")
+	expect.EqualText(ref t.ask("EXPIRE k 10 GT LT"), "-ERR GT and LT options at the same time are not compatible\r\n")
+	expect.EqualText(ref t.ask("EXPIRE k 10 Soon"), "-ERR Unsupported option Soon\r\n")
+
+	t.end()
+}
+
+// A time too far from now for Redis is refused, and a very negative one
+// takes the key out rather than wrapping into a distant expiry.
+func TestExpireRange() {
+	t := open()
+
+	expect.EqualText(ref t.ask("SET k v"), "+OK\r\n")
+	expect.EqualText(ref t.ask("PEXPIRE k 9223372036854775807"), "-ERR invalid expire time in 'pexpire' command\r\n")
+	expect.EqualText(ref t.ask("PEXPIRE k -9223372036855"), ":1\r\n")
+	expect.EqualText(ref t.ask("EXISTS k"), ":0\r\n")
+
+	expect.EqualText(ref t.ask("SET k v"), "+OK\r\n")
+	expect.EqualText(ref t.ask("EXPIRE k -9223372036854"), ":1\r\n")
+	expect.EqualText(ref t.ask("EXISTS k"), ":0\r\n")
+
+	t.end()
+}

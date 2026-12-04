@@ -1,0 +1,570 @@
+// Copyright (c) 2026 Arsene Gandote
+// Use of this source code is governed by the MIT License
+// that can be found in the LICENSE file.
+
+package larder
+
+// The largest bulk string a command may send, Redis's default
+// proto-max-bulk-len, and the most arguments one may have: a header
+// claiming more is a protocol error, so that a client cannot make a
+// server hold memory it never sends.
+const maxBulkLength = 512 * 1024 * 1024
+const maxArrayLength = 1024 * 1024
+
+// The longest line a server waits for the end of, an inline command or
+// the header of an array or a bulk string, Redis's own bound.
+const maxLineLength = 64 * 1024
+
+// The most digits a length may have: more cannot be a length under the
+// bounds above, and stopping there keeps the number from overflowing.
+const maxLengthDigits = 18
+
+// The characters an inline command's quoting is written with.
+const singleQuote byte = '\''
+const doubleQuote byte = '"'
+const backslash byte = '\\'
+const plusSign byte = '+'
+const minusSign byte = '-'
+const openBrace byte = '{'
+
+// What a protocol error tells the client, as Redis words it.
+const unbalancedQuotesText = "unbalanced quotes in request"
+const invalidBulkLengthText = "invalid bulk length"
+const invalidMultibulkLengthText = "invalid multibulk length"
+const invalidMessageText = "invalid message"
+const tooBigInlineText = "too big inline request"
+const tooBigMultibulkText = "too big mbulk count string"
+const tooBigBulkText = "too big bulk count string"
+const expectedBulkText = "expected '$', got '"
+const quoteText = "'"
+
+// The words of Tile38's SET whose last argument may be a quoted text
+// with spaces in it.
+const tile38Set = "set"
+const tile38String = "string"
+
+// A Parsed is the one command Parse read: it lends the command, whose
+// arguments are lent from the bytes Parse was given.
+struct Parsed {
+	input  ref []byte
+	layout layout
+}
+
+// A NextCommand is the command ReadNextCommand read from the start of
+// a packet: the command, the form it was sent in, and where the rest
+// of the packet starts.
+struct NextCommand {
+	input  ref []byte
+	layout layout
+	kind   Kind
+	rest   int
+}
+
+// A batchEnd is where parsing a batch stopped: the bytes of the
+// complete commands read, and the protocol error that stopped it, if
+// one did.
+struct batchEnd {
+	consumed int
+	failure  Failure?
+}
+
+// A step is what reading one command found: the command, or an empty
+// line skipped, ending before next; a command whose bytes have not all
+// come; or bytes that are not a command.
+enum step {
+	Read(next int)
+	Short
+	Bad(Failure)
+}
+
+// Parse reads the one command raw holds, sent as RESP or inline: a
+// Failure of Kind Incomplete when raw stops before the command's end,
+// TooMuchData when bytes follow it, and Protocol when raw is not a
+// command. The command's arguments are lent from raw.
+//
+//	parsed := larder.Parse("*1\r\n$4\r\nPING\r\n".Bytes())?
+//	cmd := parsed.Command()
+func Parse(raw ref []byte) Result<Parsed, Failure> {
+	p := newLayout()
+	at := 0
+
+	for len(p.entries) == 0 {
+		if at >= len(raw) {
+			return Err(incompleteError())
+		}
+
+		match readServerCommand(raw, at, mut p) {
+			Read(next) => at = next,
+			Short => return Err(incompleteError()),
+			Bad(e) => return Err(e),
+		}
+	}
+
+	if at != len(raw) {
+		return Err(failureOf(TooMuchData, tooMuchDataText))
+	}
+
+	return Ok(Parsed{input: raw, layout: p})
+}
+
+// Command returns the command Parse read.
+func (p ref Parsed) Command() Command {
+	return Command{input: p.input, layout: ref p.layout, index: 0}
+}
+
+// ReadNextCommand reads the command at the start of packet, in any of
+// the forms a server may be sent: RESP's array of bulk strings, a
+// Tile38 frame, or an inline line. It returns None when the packet
+// stops before the command's end, so that a reader waits for more, and
+// a Failure of Kind Protocol when the packet does not start with a
+// command. Unlike a server, it gives a command of no argument for an
+// empty array or an empty line, whose Len is 0. The command's
+// arguments are lent from packet.
+//
+//	next := larder.ReadNextCommand(packet)? ?? return // wait for more
+//	cmd := next.Command()
+//	packet = next.Rest()
+func ReadNextCommand(packet ref []byte) Result<NextCommand?, Failure> {
+	if len(packet) == 0 {
+		return Ok(None)
+	}
+
+	p := newLayout()
+	first := packet[0]
+
+	kind := match {
+		first == arrayMark => Redis,
+		first == bulkStringMark => Tile38,
+		_ => Telnet,
+	}
+
+	found := match kind {
+		Redis => readMultibulk(packet, 0, mut p, true),
+		Tile38 => readTile38(packet, mut p),
+		Telnet => readInline(packet, 0, mut p, true),
+	}
+
+	return match found {
+		Read(next) => Ok(Some(NextCommand{input: packet, layout: p, kind: kind, rest: next})),
+		Short => Ok(None),
+		Bad(e) => Err(e),
+	}
+}
+
+// Command returns the command read.
+func (n ref NextCommand) Command() Command {
+	return Command{input: n.input, layout: ref n.layout, index: 0}
+}
+
+// Kind returns the form the command was sent in.
+func (n ref NextCommand) Kind() Kind { return n.kind }
+
+// Rest returns the bytes of the packet after the command.
+func (n ref NextCommand) Rest() ref []byte {
+	return ref n.input[n.rest:]
+}
+
+// parseBatch reads every complete command at the start of input into
+// p, as a server reads them: RESP's arrays and inline lines, an empty
+// line skipped. It stops at a command whose bytes have not all come,
+// or at bytes that are not a command, and says where.
+func parseBatch(input ref []byte, p mut layout) batchEnd {
+	at := 0
+
+	for at < len(input) {
+		match readServerCommand(input, at, mut p) {
+			Read(next) => at = next,
+			Short => return batchEnd{consumed: at, failure: None},
+			Bad(e) => return batchEnd{consumed: at, failure: Some(e)},
+		}
+	}
+
+	return batchEnd{consumed: at, failure: None}
+}
+
+// readServerCommand reads the command at input[at:] as a server reads
+// one: an array when it starts with '*', an inline line otherwise.
+func readServerCommand(input ref []byte, at int, p mut layout) step {
+	if input[at] == arrayMark {
+		return readMultibulk(input, at, mut p, false)
+	}
+
+	return readInline(input, at, mut p, false)
+}
+
+// readMultibulk reads the array of bulk strings at input[at:], each
+// bulk's span added to p, and the command's entry once all are read.
+// keepEmpty takes an array of none as a command of no argument, as
+// ReadNextCommand does; a server refuses one.
+func readMultibulk(input ref []byte, at int, p mut layout, keepEmpty bool) step {
+	headerEnd := findLineFeed(input, at+1) ?? return longLine(input, at, tooBigMultibulkText)
+	count := readLength(input, at+1, headerEnd) ?? return Bad(protocolError(invalidMultibulkLengthText))
+
+	if count > maxArrayLength || count < 0 || (count == 0 && !keepEmpty) {
+		return Bad(protocolError(invalidMultibulkLengthText))
+	}
+
+	first := len(p.spans)
+	pos := headerEnd + 1
+
+	for n := 0; n < count; n++ {
+		match readBulk(input, pos) {
+			Ok(found) => match found {
+				Some(s) => {
+					p.spans.Push(s)
+					pos = s.end + len(lineEnd)
+				},
+				None => {
+					p.spans.Truncate(first)
+					return Short
+				},
+			},
+			Err(e) => {
+				p.spans.Truncate(first)
+				return Bad(e)
+			},
+		}
+	}
+
+	p.entries.Push(entry{rawStart: at, rawEnd: pos, inline: false, first: first, count: count})
+	return Read(pos)
+}
+
+// readBulk reads the bulk string at input[pos:] and returns the span of
+// its bytes, or None when they have not all come.
+func readBulk(input ref []byte, pos int) Result<span?, Failure> {
+	if pos >= len(input) {
+		return Ok(None)
+	}
+
+	if input[pos] != bulkStringMark {
+		return Err(expectedBulkError(input[pos]))
+	}
+
+	headerEnd := findLineFeed(input, pos+1) ?? {
+		if len(input)-pos > maxLineLength {
+			return Err(protocolError(tooBigBulkText))
+		}
+
+		return Ok(None)
+	}
+
+	size := readLength(input, pos+1, headerEnd) ?? return Err(protocolError(invalidBulkLengthText))
+
+	if size < 0 || size > maxBulkLength {
+		return Err(protocolError(invalidBulkLengthText))
+	}
+
+	start := headerEnd + 1
+	end := start + size
+
+	if end+len(lineEnd) > len(input) {
+		return Ok(None)
+	}
+
+	if input[end] != carriageReturn || input[end+1] != lineFeed {
+		return Err(protocolError(invalidBulkLengthText))
+	}
+
+	return Ok(Some(span{start: start, end: end}))
+}
+
+// readInline reads the line at input[at:] as an inline command: words
+// split at spaces, a word quoted with " or ' keeping its spaces and
+// its escapes read. The words go to p's scratch bytes, and after them
+// the command written as RESP, its raw form. An empty line is skipped,
+// or taken as a command of no argument when keepEmpty is set.
+func readInline(input ref []byte, at int, p mut layout, keepEmpty bool) step {
+	lineFeedAt := findLineFeed(input, at) ?? return longLine(input, at, tooBigInlineText)
+	end := lineFeedAt
+
+	if end > at && input[end-1] == carriageReturn {
+		end--
+	}
+
+	line := input[at:end]
+	firstSpan := len(p.spans)
+	scratchStart := len(p.scratch)
+
+	if !splitWords(line, mut p) {
+		p.spans.Truncate(firstSpan)
+		p.scratch.Truncate(scratchStart)
+		return Bad(protocolError(unbalancedQuotesText))
+	}
+
+	count := len(p.spans) - firstSpan
+
+	if count == 0 && !keepEmpty {
+		return Read(lineFeedAt + 1)
+	}
+
+	rawStart := len(p.scratch)
+	appendHead(mut p.scratch, arrayMark, count)
+
+	for k := firstSpan; k < firstSpan+count; k++ {
+		s := p.spans[k]
+		appendHead(mut p.scratch, bulkStringMark, s.end-s.start)
+
+		for j := s.start; j < s.end; j++ {
+			p.scratch.Push(p.scratch[j])
+		}
+
+		p.scratch.Extend(lineEnd.Bytes())
+	}
+
+	p.entries.Push(entry{rawStart: rawStart, rawEnd: len(p.scratch), inline: true, first: firstSpan, count: count})
+	return Read(lineFeedAt + 1)
+}
+
+// splitWords writes the words of line to p's scratch bytes, each with
+// its span, and reports false when a quote is not closed, or a quote
+// stands inside a word or right after a quoted one.
+func splitWords(line ref []byte, p mut layout) bool {
+	i := 0
+
+	for {
+		for i < len(line) && line[i] == space {
+			i++
+		}
+
+		if i >= len(line) {
+			return true
+		}
+
+		start := len(p.scratch)
+		c := line[i]
+
+		if c == doubleQuote || c == singleQuote {
+			i = readQuoted(line, i, mut p.scratch) ?? return false
+
+			if i < len(line) && line[i] != space {
+				return false
+			}
+		} else {
+			for i < len(line) && line[i] != space {
+				if line[i] == doubleQuote || line[i] == singleQuote {
+					return false
+				}
+
+				p.scratch.Push(line[i])
+				i++
+			}
+		}
+
+		p.spans.Push(span{start: start, end: len(p.scratch)})
+	}
+}
+
+// readQuoted writes the quoted word at line[at:], its quotes dropped
+// and its escapes read, to out, and returns where the word ends, or
+// None when its quote is not closed.
+func readQuoted(line ref []byte, at int, out mut []byte) int? {
+	quote := line[at]
+	i := at + 1
+
+	for i < len(line) {
+		c := line[i]
+
+		match {
+			c == backslash && i+1 < len(line) => {
+				out.Push(unescape(line[i+1]))
+				i += 2
+			},
+			c == quote => return Some(i + 1),
+			_ => {
+				out.Push(c)
+				i++
+			},
+		}
+	}
+
+	return None
+}
+
+// unescape returns the character an escape in a quoted word stands
+// for: the control character for n, r and t, and the character itself
+// for any other.
+func unescape(c byte) byte {
+	return match c {
+		'n' => '\n',
+		'r' => '\r',
+		't' => '\t',
+		_ => c,
+	}
+}
+
+// readTile38 reads the Tile38 frame at the start of packet, "$len
+// text\r\n": the text is one argument when it is a JSON object, and its
+// words otherwise, the last a quoted text kept whole after SET's
+// STRING.
+func readTile38(packet ref []byte, p mut layout) step {
+	spaceAt := findByte(packet, 1, space) ?? return Short
+	size := readDecimal(packet[1:spaceAt]) ?? return Bad(protocolError(invalidMessageText))
+
+	if size < 0 || size > maxBulkLength {
+		return Bad(protocolError(invalidMessageText))
+	}
+
+	start := spaceAt + 1
+	end := start + size
+
+	if end+len(lineEnd) > len(packet) {
+		return Short
+	}
+
+	if packet[end] != carriageReturn || packet[end+1] != lineFeed {
+		return Bad(protocolError(invalidMessageText))
+	}
+
+	first := len(p.spans)
+
+	if size > 0 && packet[start] == openBrace {
+		p.spans.Push(span{start: start, end: end})
+	} else {
+		splitTile38(packet, start, end, mut p)
+	}
+
+	p.entries.Push(entry{rawStart: 0, rawEnd: end + len(lineEnd), inline: false, first: first, count: len(p.spans) - first})
+	return Read(end + len(lineEnd))
+}
+
+// splitTile38 adds the spans of the words of packet[start:end], split
+// at single spaces, empty words dropped: after SET and a word STRING,
+// a quoted rest of the text is one argument, its quotes dropped.
+func splitTile38(packet ref []byte, start int, end int, p mut layout) {
+	first := len(p.spans)
+	i := start
+
+	for i < end {
+		if packet[i] == space {
+			i++
+			continue
+		}
+
+		if packet[i] == doubleQuote && packet[end-1] == doubleQuote && end-i >= 2 && isQuotedSetString(packet, p, first) {
+			p.spans.Push(span{start: i + 1, end: end - 1})
+			return
+		}
+
+		wordEnd := findByte(packet[0:end], i, space) ?? end
+		p.spans.Push(span{start: i, end: wordEnd})
+		i = wordEnd
+	}
+}
+
+// isQuotedSetString reports whether the words read so far, from the
+// span first, are a SET whose last word is STRING, after which Tile38
+// sends its text quoted.
+func isQuotedSetString(packet ref []byte, p ref layout, first int) bool {
+	if len(p.spans)-first < 2 {
+		return false
+	}
+
+	name := p.spans[first]
+	last := p.spans[len(p.spans)-1]
+	return equalFoldASCII(packet[name.start:name.end], tile38Set.Bytes()) && equalFoldASCII(packet[last.start:last.end], tile38String.Bytes())
+}
+
+// readLength reads the decimal number in input[from:lineFeedAt-1], the
+// text between a mark and the "\r\n" that ends the line, or None when
+// the line does not end in "\r\n" or the text is not a number: a sign
+// and at most maxLengthDigits digits.
+func readLength(input ref []byte, from int, lineFeedAt int) int? {
+	if lineFeedAt-1 < from || input[lineFeedAt-1] != carriageReturn {
+		return None
+	}
+
+	return readDecimal(input[from : lineFeedAt-1])
+}
+
+// readDecimal reads text as a decimal number with an optional sign, or
+// None when it is not one or has more than maxLengthDigits digits.
+func readDecimal(text ref []byte) int? {
+	i := 0
+	negative := false
+
+	if len(text) > 0 && (text[0] == minusSign || text[0] == plusSign) {
+		negative = text[0] == minusSign
+		i = 1
+	}
+
+	digits := len(text) - i
+
+	if digits == 0 || digits > maxLengthDigits {
+		return None
+	}
+
+	n := 0
+
+	for i < len(text) {
+		c := text[i]
+
+		if c < '0' || c > '9' {
+			return None
+		}
+
+		n = n*decimal + int(c-'0')
+		i++
+	}
+
+	if negative {
+		return Some(-n)
+	}
+
+	return Some(n)
+}
+
+// longLine returns what a line that has not ended yet means: Short,
+// to wait for its end, or the protocol error message when it is past
+// the longest a server waits for.
+func longLine(input ref []byte, at int, message ref string) step {
+	if len(input)-at > maxLineLength {
+		return Bad(protocolError(message))
+	}
+
+	return Short
+}
+
+// expectedBulkError returns the error of an array's element that is
+// not a bulk string, naming the byte it starts with.
+func expectedBulkError(got byte) Failure {
+	text := []byte{}
+	text.Extend(expectedBulkText.Bytes())
+	text.Push(got)
+	text.Extend(quoteText.Bytes())
+	return protocolError(text.Text())
+}
+
+// findLineFeed returns the offset of the first line feed in input from
+// at, or None.
+func findLineFeed(input ref []byte, at int) int? {
+	return findByte(input, at, lineFeed)
+}
+
+// findByte returns the offset of the first c in input from at, or
+// None.
+func findByte(input ref []byte, at int, c byte) int? {
+	for i := at; i < len(input); i++ {
+		if input[i] == c {
+			return Some(i)
+		}
+	}
+
+	return None
+}
+
+// equalFoldASCII reports whether a and b are the same bytes, ASCII
+// letters compared without case.
+func equalFoldASCII(a ref []byte, b ref []byte) bool {
+	if len(a) != len(b) {
+		return false
+	}
+
+	for i, c := range a {
+		if lowerASCII(c) != lowerASCII(b[i]) {
+			return false
+		}
+	}
+
+	return true
+}

@@ -1,0 +1,48 @@
+// Copyright (c) 2026 Arsene Gandote
+// Use of this source code is governed by the MIT License
+// that can be found in the LICENSE file.
+
+package main
+
+import (
+	"expect"
+	"strconv"
+)
+
+// INFO tells the version and the keys there are.
+func TestInfo() {
+	t := open()
+
+	expect.EqualText(ref t.ask("SET k v"), "+OK\r\n")
+	reply := t.ask("INFO")
+	expect.Contains(ref reply, "redis_version:7.2.0\r\n")
+	expect.Contains(ref reply, "larder_version:0.1.0\r\n")
+	expect.Contains(ref reply, "db0:keys=1\r\n")
+
+	t.end()
+}
+
+// CONFIG GET answers the settings a pattern names, every one for *.
+func TestConfig() {
+	t := open()
+
+	expect.EqualText(ref t.ask("CONFIG GET save appendonly"), "*4\r\n$4\r\nsave\r\n$0\r\n\r\n$10\r\nappendonly\r\n$2\r\nno\r\n")
+	expect.HasPrefix(ref t.ask("CONFIG GET *"), "*8\r\n")
+	expect.EqualText(ref t.ask("CONFIG GET nothing"), "*0\r\n")
+	expect.EqualText(ref t.ask("CONFIG GET"), "-ERR wrong number of arguments for 'config|get' command\r\n")
+	expect.EqualText(ref t.ask("CONFIG SET save x"), "-ERR unknown subcommand 'SET'. Try CONFIG HELP.\r\n")
+
+	t.end()
+}
+
+// COMMAND counts the commands, and answers DOCS with none.
+func TestCommand() {
+	t := open()
+
+	expect.EqualText(ref t.ask("COMMAND"), "*0\r\n")
+	expect.EqualText(ref t.ask("COMMAND DOCS"), "*0\r\n")
+	expect.EqualText(ref t.ask("COMMAND COUNT"), ref (":" + strconv.Itoa(len(commandTable())) + "\r\n"))
+	expect.EqualText(ref t.ask("COMMAND LIST"), "-ERR unknown subcommand 'LIST'. Try COMMAND HELP.\r\n")
+
+	t.end()
+}

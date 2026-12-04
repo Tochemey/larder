@@ -1,0 +1,145 @@
+// Copyright (c) 2026 Arsene Gandote
+// Use of this source code is governed by the MIT License
+// that can be found in the LICENSE file.
+
+// Package larder is a framework for servers that speak Redis's
+// protocol, RESP: a server reads its clients' commands, hands each to a
+// Handler with the connection to answer on, and writes the replies
+// back in one write per batch of commands read.
+//
+//	struct echo impl larder.Handler<()> {}
+//
+//	func (e ref echo) ServeRESP(conn mut larder.Conn<()>, cmd ref larder.Command) {
+//		match {
+//			cmd.Is("ping") => conn.WriteString("PONG"),
+//			_ => conn.WriteError("ERR unknown command"),
+//		}
+//	}
+//
+//	larder.ListenAndServe(":6380", echo{})?
+//
+// A command's arguments are lent from the bytes the connection read,
+// for the handler's call: nothing is copied or allocated to serve one,
+// and a handler that tried to keep an argument is refused when the
+// program is compiled. A handler is a value of a type that implements
+// Handler; one handler serves every connection, held in a sync.Arc and
+// lent to each call, so what it changes is held in sync's types.
+//
+// The package also reads and writes the protocol on its own: Parse and
+// ReadNextCommand read commands from bytes, Reader from a stream,
+// ReadNextValue any value a server sends, and Writer and the Append
+// functions write replies.
+package larder
+
+import "io"
+
+// The text of the errors that are not the client's fault.
+const incompleteText = "incomplete command"
+const tooMuchDataText = "too much data"
+const detachedText = "detached"
+const notServingText = "not serving"
+const protocolPrefix = "Protocol error: "
+const endedText = "the stream ended"
+
+// A Failure is what went wrong reading a command, serving one or
+// registering one. Kind tells which; Error gives the message, a
+// protocol error's as a client is told it, "Protocol error: invalid
+// bulk length". It implements the predeclared Error trait, and is named
+// apart from it so that the package's code can name the trait too.
+struct Failure impl Error, Clone {
+	kind    FailureKind
+	message string
+	cause   io.Error?
+}
+
+// A FailureKind says what a Failure is about.
+enum FailureKind impl Copy, Eq {
+	// Protocol is bytes that are not a command: the connection that
+	// sent them is told so and closed.
+	Protocol
+
+	// Incomplete is a command whose bytes stop before its end, the
+	// end of the bytes given or of the stream read.
+	Incomplete
+
+	// Ended is the end of a stream between two commands: the client
+	// closed its side.
+	Ended
+
+	// Stream is a read of the stream that failed, the io.Error that
+	// Cause gives.
+	Stream
+
+	// TooMuchData is bytes left after the one command Parse reads.
+	TooMuchData
+
+	// Detached is the end of a connection's serving by Detach: its
+	// handler took the connection over.
+	Detached
+
+	// NotServing is a Close of a server that is not listening.
+	NotServing
+
+	// Registration is a command name ServeMux refuses: an empty one,
+	// or one registered already.
+	Registration
+}
+
+// Error returns the message, with "Protocol error: " before a
+// protocol error's.
+func (e ref Failure) Error() string {
+	if e.kind == Protocol {
+		return protocolPrefix + e.message
+	}
+
+	return e.message.Clone()
+}
+
+// Kind returns what the error is about.
+func (e ref Failure) Kind() FailureKind { return e.kind }
+
+// IsProtocol reports whether the error is bytes that are not a
+// command, which a server tells the client of and closes the
+// connection on.
+func (e ref Failure) IsProtocol() bool { return e.kind == Protocol }
+
+// Cause returns the io.Error of a read that failed, a Failure of Kind
+// Stream, or None.
+func (e ref Failure) Cause() ref io.Error? {
+	if c := e.cause {
+		return Some(c)
+	}
+
+	return None
+}
+
+// Clone returns a copy of the error.
+func (e ref Failure) Clone() Failure {
+	var cause io.Error? = None
+	if c := e.cause {
+		cause = Some(c.Clone())
+	}
+
+	return Failure{kind: e.kind, message: e.message.Clone(), cause: cause}
+}
+
+// protocolError returns the protocol error with the message given.
+func protocolError(message ref string) Failure {
+	return failureOf(Protocol, message)
+}
+
+// incompleteError returns the error of a command cut short.
+func incompleteError() Failure {
+	return failureOf(Incomplete, incompleteText)
+}
+
+// streamError returns the error of a read that failed, keeping it.
+func streamError(cause io.Error) Failure {
+	return Failure{kind: Stream, message: cause.Error(), cause: Some(cause)}
+}
+
+// failureOf returns the Failure of a kind with the message given, and
+// no cause.
+func failureOf(kind FailureKind, message ref string) Failure {
+	return Failure{kind: kind, message: message.Clone(), cause: None}
+}

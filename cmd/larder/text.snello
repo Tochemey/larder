@@ -1,0 +1,281 @@
+// Copyright (c) 2026 Arsene Gandote
+// Use of this source code is governed by the MIT License
+// that can be found in the LICENSE file.
+
+package main
+
+import (
+	"time"
+
+	"larder"
+	"store"
+)
+
+// The error of DECRBY by the least 64-bit integer, which cannot be
+// negated.
+const decrementOverflowText = "ERR decrement would overflow"
+
+// The name SET's expiry errors give.
+const setCommand = "set"
+
+// Where SET's options start: after its name, key and value.
+const firstSetOption = 3
+
+// How SET's expiry is written: EX, PX, EXAT or PXAT.
+enum expiryForm impl Copy, Eq {
+	// inSeconds is EX: seconds from now.
+	inSeconds
+
+	// inMillis is PX: milliseconds from now.
+	inMillis
+
+	// atSeconds is EXAT: a time in seconds since 1970.
+	atSeconds
+
+	// atMillis is PXAT: a time in milliseconds since 1970.
+	atMillis
+}
+
+// get answers a key's value, or the null reply when it is missing.
+func get(s ref server, conn mut larder.Conn<client>, cmd ref larder.Command) {
+	match s.keys.Get(argument(cmd, 1), func(value ref []byte) { conn.WriteBulk(value) }) {
+		Ok(found) => {
+			if !found {
+				conn.WriteNull()
+			}
+		},
+		Err(failure) => writeFailure(mut conn, failure),
+	}
+}
+
+// set writes a key's value, as its options say: NX, XX, GET, EX, PX,
+// EXAT, PXAT and KEEPTTL.
+func set(s ref server, conn mut larder.Conn<client>, cmd ref larder.Command) {
+	options := match setOptions(cmd) {
+		Ok(read) => read,
+		Err(text) => {
+			conn.WriteError(ref text)
+			return
+		},
+	}
+
+	outcome := match s.keys.Set(argument(cmd, 1), argument(cmd, 2), options) {
+		Ok(done) => done,
+		Err(failure) => {
+			writeFailure(mut conn, failure)
+			return
+		},
+	}
+
+	match {
+		options.Previous => writeValue(mut conn, ref outcome.Old),
+		outcome.Written => conn.WriteString(ok),
+		_ => conn.WriteNull(),
+	}
+}
+
+// setIfAbsent writes a key's value when the key is missing, and answers
+// whether it did.
+func setIfAbsent(s ref server, conn mut larder.Conn<client>, cmd ref larder.Command) {
+	options := store.SetOptions{When: store.IfAbsent}
+
+	match s.keys.Set(argument(cmd, 1), argument(cmd, 2), options) {
+		Ok(outcome) => writeBoolean(mut conn, outcome.Written),
+		Err(failure) => writeFailure(mut conn, failure),
+	}
+}
+
+// getDelete answers a key's value and takes the key out.
+func getDelete(s ref server, conn mut larder.Conn<client>, cmd ref larder.Command) {
+	match s.keys.GetDelete(argument(cmd, 1)) {
+		Ok(value) => writeValue(mut conn, ref value),
+		Err(failure) => writeFailure(mut conn, failure),
+	}
+}
+
+// getMany answers the values of its keys, the null reply for a key that
+// is missing or holds no string.
+func getMany(s ref server, conn mut larder.Conn<client>, cmd ref larder.Command) {
+	conn.WriteArray(cmd.Len() - 1)
+
+	for i := 1; i < cmd.Len(); i++ {
+		match s.keys.Get(argument(cmd, i), func(value ref []byte) { conn.WriteBulk(value) }) {
+			Ok(found) => {
+				if !found {
+					conn.WriteNull()
+				}
+			},
+			Err(_) => conn.WriteNull(),
+		}
+	}
+}
+
+// setMany writes the values of its keys, given in pairs; each key is
+// written under its own shard's lock, so no reader sees a key half
+// written, and a reader may see some keys written and not others.
+func setMany(s ref server, conn mut larder.Conn<client>, cmd ref larder.Command) {
+	if cmd.Len()%2 == 0 {
+		writeArity(mut conn, "mset")
+		return
+	}
+
+	for i := 1; i < cmd.Len(); i += 2 {
+		_ = s.keys.Set(argument(cmd, i), argument(cmd, i+1), store.SetOptions{})
+	}
+
+	conn.WriteString(ok)
+}
+
+// appendValue adds to a key's string, and answers its new length.
+func appendValue(s ref server, conn mut larder.Conn<client>, cmd ref larder.Command) {
+	match s.keys.Append(argument(cmd, 1), argument(cmd, 2)) {
+		Ok(newLength) => conn.WriteInt(newLength),
+		Err(failure) => writeFailure(mut conn, failure),
+	}
+}
+
+// length answers the length of a key's string.
+func length(s ref server, conn mut larder.Conn<client>, cmd ref larder.Command) {
+	match s.keys.Length(argument(cmd, 1)) {
+		Ok(found) => conn.WriteInt(found),
+		Err(failure) => writeFailure(mut conn, failure),
+	}
+}
+
+// increment adds 1 to a key's integer.
+func increment(s ref server, conn mut larder.Conn<client>, cmd ref larder.Command) {
+	addTo(s, mut conn, argument(cmd, 1), 1)
+}
+
+// decrement takes 1 from a key's integer.
+func decrement(s ref server, conn mut larder.Conn<client>, cmd ref larder.Command) {
+	addTo(s, mut conn, argument(cmd, 1), -1)
+}
+
+// incrementBy adds its argument to a key's integer.
+func incrementBy(s ref server, conn mut larder.Conn<client>, cmd ref larder.Command) {
+	by := store.ParseInteger(argument(cmd, 2)) ?? {
+		writeFailure(mut conn, store.NotInteger)
+		return
+	}
+
+	addTo(s, mut conn, argument(cmd, 1), by)
+}
+
+// decrementBy takes its argument from a key's integer.
+func decrementBy(s ref server, conn mut larder.Conn<client>, cmd ref larder.Command) {
+	by := store.ParseInteger(argument(cmd, 2)) ?? {
+		writeFailure(mut conn, store.NotInteger)
+		return
+	}
+
+	if by == leastInteger {
+		conn.WriteError(decrementOverflowText)
+		return
+	}
+
+	addTo(s, mut conn, argument(cmd, 1), -by)
+}
+
+// addTo adds by to key's integer, and answers the sum.
+func addTo(s ref server, conn mut larder.Conn<client>, key ref []byte, by i64) {
+	match s.keys.Increment(key, by) {
+		Ok(sum) => conn.WriteInt64(sum),
+		Err(failure) => writeFailure(mut conn, failure),
+	}
+}
+
+// writeValue answers a value, or the null reply for none.
+func writeValue(conn mut larder.Conn<client>, value ref (([]byte)?)) {
+	match value {
+		Some(bytes) => conn.WriteBulk(bytes),
+		None => conn.WriteNull(),
+	}
+}
+
+// setOptions reads SET's options after its key and value as Redis reads
+// them, or returns the error to answer: first a word SET does not take,
+// or one that conflicts with another, NX with XX and one expiry with
+// another, an option given twice taking its last value; then an expiry
+// that is no integer, is not positive, or is past what a 64-bit count
+// of milliseconds holds.
+func setOptions(cmd ref larder.Command) Result<store.SetOptions, string> {
+	options := store.SetOptions{}
+	absent := false
+	present := false
+	keep := false
+	var form expiryForm? = None
+	expiryAt := 0
+	i := firstSetOption
+
+	for i < cmd.Len() {
+		if written := expiryFormOf(cmd, i) {
+			if i+1 >= cmd.Len() || keep || (form ?? written) != written {
+				return Err(syntaxText.Clone())
+			}
+
+			form = Some(written)
+			expiryAt = i + 1
+			i += 2
+			continue
+		}
+
+		match {
+			cmd.ArgIs(i, "nx") && !present => absent = true,
+			cmd.ArgIs(i, "xx") && !absent => present = true,
+			cmd.ArgIs(i, "get") => options.Previous = true,
+			cmd.ArgIs(i, "keepttl") && form.IsNone() => keep = true,
+			_ => return Err(syntaxText.Clone()),
+		}
+
+		i++
+	}
+
+	options.When = match {
+		absent => store.IfAbsent,
+		present => store.IfPresent,
+		_ => store.Always,
+	}
+
+	options.Expiry = match form {
+		Some(written) => store.After(expiryOf(argument(cmd, expiryAt), written)?),
+		None => if keep { store.Keep } else { store.Never },
+	}
+
+	return Ok(options)
+}
+
+// expiryFormOf returns the expiry the argument at index names, EX, PX,
+// EXAT or PXAT, or None for any other word.
+func expiryFormOf(cmd ref larder.Command, index int) expiryForm? {
+	return match {
+		cmd.ArgIs(index, "ex") => Some(inSeconds),
+		cmd.ArgIs(index, "px") => Some(inMillis),
+		cmd.ArgIs(index, "exat") => Some(atSeconds),
+		cmd.ArgIs(index, "pxat") => Some(atMillis),
+		_ => None,
+	}
+}
+
+// expiryOf reads SET's expiry, written as form says, as the time from
+// now, or returns the error to answer.
+func expiryOf(text ref []byte, form expiryForm) Result<time.Duration, string> {
+	given := store.ParseInteger(text) ?? return Err(store.NotInteger.Error())
+	inSecondsForm := form == inSeconds || form == atSeconds
+
+	if given <= 0 || (inSecondsForm && given > mostSeconds) {
+		return Err(expireTimePrefix + setCommand + expireTimeEnd)
+	}
+
+	millis := if inSecondsForm { given * millisPerSecond } else { given }
+
+	if form == atSeconds || form == atMillis {
+		return Ok(millisOf(millis - time.Now().UnixMilli()))
+	}
+
+	if !fitsAfterNow(millis) {
+		return Err(expireTimePrefix + setCommand + expireTimeEnd)
+	}
+
+	return Ok(millisOf(millis))
+}

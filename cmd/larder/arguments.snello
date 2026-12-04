@@ -1,0 +1,104 @@
+// Copyright (c) 2026 Arsene Gandote
+// Use of this source code is governed by the MIT License
+// that can be found in the LICENSE file.
+
+package main
+
+import (
+	"time"
+
+	"larder"
+	"store"
+)
+
+// The errors of an argument the command does not take, of a subcommand
+// it does not have, and of an expiry out of range, in Redis's words
+// around the names they give.
+const syntaxText = "ERR syntax error"
+const unknownSubcommandText = "ERR unknown subcommand '"
+const helpText = "'. Try "
+const helpEnd = " HELP."
+const expireTimePrefix = "ERR invalid expire time in '"
+const expireTimeEnd = "' command"
+
+// The most bytes of a subcommand's name an error sends back, as Redis
+// cuts it.
+const maxEchoed = 128
+
+// The largest and least 64-bit integers, the most milliseconds a
+// duration holds, and the most seconds whose milliseconds a 64-bit
+// integer holds, either way.
+const largestInteger i64 = 9223372036854775807
+const leastInteger i64 = -9223372036854775808
+const mostMillis i64 = 9223372036854
+const mostSeconds i64 = 9223372036854775
+
+// How many milliseconds a second is.
+const millisPerSecond i64 = 1000
+
+// argument lends the argument at index, which the command's arity
+// guarantees, or nothing when it is missing.
+func argument(cmd ref larder.Command, index int) ref []byte {
+	return cmd.Arg(index) ?? "".Bytes()
+}
+
+// writeFailure answers a store's failure with its error.
+func writeFailure(conn mut larder.Conn<client>, failure store.Failure) {
+	conn.WriteError(ref failure.Error())
+}
+
+// writeArity answers that the command was given the wrong number of
+// arguments; a subcommand is named after its command, "client|setname".
+func writeArity(conn mut larder.Conn<client>, name ref string) {
+	conn.WriteError(ref (arityPrefix + name + arityEnd))
+}
+
+// writeUnknownSubcommand answers a subcommand the command does not have,
+// as Redis answers it: "ERR unknown subcommand 'kill'. Try CLIENT HELP.",
+// the subcommand's name cut at maxEchoed bytes.
+func writeUnknownSubcommand(conn mut larder.Conn<client>, cmd ref larder.Command, command ref string) {
+	sub := argument(cmd, 1)
+	message := []byte{}
+
+	message.Extend(unknownSubcommandText.Bytes())
+	message.Extend(sub[0:min(len(sub), maxEchoed)])
+	message.Extend(helpText.Bytes())
+	message.Extend(command.Bytes())
+	message.Extend(helpEnd.Bytes())
+
+	conn.WriteError(message.Text())
+}
+
+// writeExpireTime answers that an expiry is out of range, naming the
+// command.
+func writeExpireTime(conn mut larder.Conn<client>, name ref string) {
+	conn.WriteError(ref (expireTimePrefix + name + expireTimeEnd))
+}
+
+// writeBoolean answers 1 for true and 0 for false, as Redis answers a
+// yes or a no.
+func writeBoolean(conn mut larder.Conn<client>, yes bool) {
+	conn.WriteInt(if yes { 1 } else { 0 })
+}
+
+// millisOf returns a count of milliseconds as a duration, held between
+// zero, which is already past, and the longest a duration is.
+func millisOf(millis i64) time.Duration {
+	return time.Duration(max(min(millis, mostMillis), 0)) * time.Millisecond
+}
+
+// secondsToMillis returns seconds as milliseconds, or None when they do
+// not fit a 64-bit integer.
+func secondsToMillis(seconds i64) i64? {
+	if seconds > mostSeconds || seconds < -mostSeconds {
+		return None
+	}
+
+	return Some(seconds * millisPerSecond)
+}
+
+// fitsAfterNow reports whether millis from now is a time a 64-bit count
+// of milliseconds since 1970 holds, as Redis requires of an expiry.
+func fitsAfterNow(millis i64) bool {
+	return millis <= largestInteger-time.Now().UnixMilli()
+}

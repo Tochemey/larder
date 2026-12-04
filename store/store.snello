@@ -1,0 +1,140 @@
+// Copyright (c) 2026 Arsene Gandote
+// Use of this source code is governed by the MIT License
+// that can be found in the LICENSE file.
+
+// Package store is Larder's keyspace: keys that hold strings or sorted
+// sets, each with an expiry or none, shared by every task that holds the
+// Store.
+//
+// The keys are spread over shards, each under a lock of its own, so
+// that tasks on different cores rarely wait for each other. A key past
+// its expiry is gone for every read at once, and taken out of memory by
+// the next write to it or by Sweep.
+//
+//	keys := store.New(64)
+//	keys.Set("name".Bytes(), "ana".Bytes(), store.SetOptions{})?
+//	name := []byte{}
+//	found := keys.Get("name".Bytes(), func(value ref []byte) { name.Extend(value) })?
+package store
+
+import (
+	"hash/fnv"
+	"sync"
+	"time"
+)
+
+// The fewest and the most shards a Store has; New takes a count between
+// them up to a power of two.
+const minShards = 1
+const maxShards = 4096
+
+// The deadline of a key that never expires.
+const noDeadline i64 = 0
+
+// The latest deadline, which a duration too long for the clock is held
+// to.
+const lastDeadline i64 = 9223372036854775807
+
+// A Store is a keyspace shared by every task that holds it: a clone is
+// the same keyspace, and a Store is Send.
+struct Store impl Clone {
+	shards sync.Arc<[]sync.RwLock<shard>>
+	mask   u64
+	clock  clock
+}
+
+// New returns an empty Store of the given number of shards, taken up
+// to a power of two between 1 and 4096: more shards let more tasks
+// write at once, at a little memory each.
+func New(shards int) Store {
+	count := minShards
+
+	for count < shards && count < maxShards {
+		count *= 2
+	}
+
+	list := []sync.RwLock<shard>{}
+
+	for i := 0; i < count; i++ {
+		list.Push(sync.NewRwLock(newShard()))
+	}
+
+	return Store{shards: sync.NewArc(list), mask: u64(count - 1), clock: clock{start: time.Now()}}
+}
+
+// Clone returns another handle on the same keyspace.
+func (s ref Store) Clone() Store {
+	return Store{shards: s.shards.Clone(), mask: s.mask, clock: s.clock}
+}
+
+// Size returns the number of keys, those past their expiry and not yet
+// taken out included.
+func (s ref Store) Size() int {
+	total := 0
+
+	for _, shard := range s.shards.Get() {
+		guard := shard.Read()
+		total += len(guard.Get().keys)
+	}
+
+	return total
+}
+
+// Clear takes every key out.
+func (s ref Store) Clear() {
+	for _, shard := range s.shards.Get() {
+		guard := shard.Write()
+		*guard.Get() = newShard()
+	}
+}
+
+// Sweep takes out keys past their expiry that no write has reached,
+// some of each shard's keys with an expiry at a time, and returns how
+// many it took out. A server calls it ten times a second, so that keys
+// nobody reads again do not stay.
+func (s ref Store) Sweep() int {
+	removed := 0
+
+	for _, shard := range s.shards.Get() {
+		guard := shard.Write()
+		removed += guard.Get().sweep(s.clock.now())
+	}
+
+	return removed
+}
+
+// shardOf returns the shard that holds key.
+func (s ref Store) shardOf(key ref []byte) ref sync.RwLock<shard> {
+	index := fnv.Sum64(key) & s.mask
+	return ref s.shards.Get()[int(index)]
+}
+
+// A clock reads the time as milliseconds since the Store was made, on
+// the monotonic clock, so that a change of the system's time moves no
+// deadline.
+struct clock impl Copy {
+	start time.Time
+}
+
+// now returns the milliseconds since the Store was made, at least 1, so
+// that no deadline is noDeadline.
+func (c clock) now() i64 {
+	return time.Since(c.start).Milliseconds() + 1
+}
+
+// deadlineAfter returns the deadline d after now, held to the clock's
+// last deadline when d is too long for it; a d of zero or less is a
+// deadline already past.
+func deadlineAfter(now i64, d time.Duration) i64 {
+	millis := d.Milliseconds()
+
+	if millis <= 0 {
+		return now
+	}
+
+	if millis > lastDeadline-now {
+		return lastDeadline
+	}
+
+	return now + millis
+}

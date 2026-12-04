@@ -1,0 +1,237 @@
+// Copyright (c) 2026 Arsene Gandote
+// Use of this source code is governed by the MIT License
+// that can be found in the LICENSE file.
+
+package larder
+
+import (
+	"expect"
+	"strings"
+)
+
+// What render writes between two commands and between two arguments.
+const commandSeparator = ";"
+const argumentSeparator = ","
+
+// A batchCase is bytes a client sent, the commands a server reads from
+// them, written as render writes them, and how many of the bytes they
+// took.
+struct batchCase {
+	input    string
+	commands string
+	consumed int
+}
+
+// A refusedCase is bytes a server refuses, and what it tells the
+// client.
+struct refusedCase {
+	input   string
+	message string
+}
+
+// Every form a server reads, alone and in a pipeline, read whole, and a
+// command not yet whole left for the next read.
+func TestParseBatch() {
+	cases := []batchCase{
+		batchCase{"*1\r\n$4\r\nPING\r\n", "PING", 14},
+		batchCase{"*3\r\n$3\r\nSET\r\n$3\r\nkey\r\n$5\r\nvalue\r\n", "SET,key,value", 33},
+		batchCase{"*1\r\n$4\r\nPING\r\n*2\r\n$3\r\nGET\r\n$1\r\nk\r\n", "PING;GET,k", 34},
+		batchCase{"*2\r\n$3\r\nSET\r\n$0\r\n\r\n", "SET,", 19},
+		batchCase{"*2\r\n$4\r\nECHO\r\n$4\r\na\r\nb\r\n", "ECHO,a\r\nb", 24},
+		batchCase{"*2\r\n$3\r\nGET\r\n$3\r\nke", "", 0},
+		batchCase{"*2\r\n$3\r\nGET\r\n", "", 0},
+		batchCase{"*2\r", "", 0},
+		batchCase{"*1\r\n$4\r\nPING\r\n*1\r\n$4\r\nPI", "PING", 14},
+		batchCase{"SET key value\r\n", "SET,key,value", 15},
+		batchCase{"GET key\n", "GET,key", 8},
+		batchCase{"  a   b  \r\n", "a,b", 11},
+		batchCase{"\r\n\nPING\r\n", "PING", 9},
+		batchCase{"GET ke", "", 0},
+		batchCase{"PING\r\n*1\r\n$4\r\nPING\r\nPING\r\n", "PING;PING;PING", 26},
+		batchCase{"SET k \"hello world\"\r\n", "SET,k,hello world", 21},
+		batchCase{"SET k 'it \"is\"'\r\n", "SET,k,it \"is\"", 17},
+		batchCase{"ECHO \"a\\nb\\tc\\\\d\\\"e\"\r\n", "ECHO,a\nb\tc\\d\"e", 22},
+		batchCase{"ECHO \"\\x41\"\r\n", "ECHO,x41", 13},
+		batchCase{"ECHO a\\nb\r\n", "ECHO,a\\nb", 11},
+		batchCase{"ECHO \"\"\r\n", "ECHO,", 9},
+		batchCase{"ECHO a\tb\r\n", "ECHO,a\tb", 10},
+	}
+
+	for _, c := range cases {
+		p := newLayout()
+		end := parseBatch(c.input.Bytes(), mut p)
+		expect.True(end.failure.IsNone())
+		batch := Commands{input: c.input.Bytes(), layout: ref p}
+		expect.Equal(ref render(ref batch), ref c.commands)
+		expect.Equal(ref end.consumed, ref c.consumed)
+	}
+}
+
+// Every protocol error a server tells a client, with Redis's words.
+func TestParseRefused() {
+	cases := []refusedCase{
+		refusedCase{"*0\r\n", "Protocol error: invalid multibulk length"},
+		refusedCase{"*-1\r\n", "Protocol error: invalid multibulk length"},
+		refusedCase{"*abc\r\n", "Protocol error: invalid multibulk length"},
+		refusedCase{"*\r\n", "Protocol error: invalid multibulk length"},
+		refusedCase{"*1\n$4\r\nPING\r\n", "Protocol error: invalid multibulk length"},
+		refusedCase{"*1048577\r\n", "Protocol error: invalid multibulk length"},
+		refusedCase{"*1234567890123456789\r\n", "Protocol error: invalid multibulk length"},
+		refusedCase{"*1\r\n+PING\r\n", "Protocol error: expected '$', got '+'"},
+		refusedCase{"*1\r\n$-1\r\n", "Protocol error: invalid bulk length"},
+		refusedCase{"*1\r\n$x\r\n", "Protocol error: invalid bulk length"},
+		refusedCase{"*1\r\n$4\nPING\r\n", "Protocol error: invalid bulk length"},
+		refusedCase{"*1\r\n$4\r\nPINGX\r\n", "Protocol error: invalid bulk length"},
+		refusedCase{"*1\r\n$536870913\r\n", "Protocol error: invalid bulk length"},
+		refusedCase{"SET k \"abc\r\n", "Protocol error: unbalanced quotes in request"},
+		refusedCase{"SET k a\"b\r\n", "Protocol error: unbalanced quotes in request"},
+		refusedCase{"SET k \"a\"b\r\n", "Protocol error: unbalanced quotes in request"},
+		refusedCase{"SET k 'a\r\n", "Protocol error: unbalanced quotes in request"},
+		refusedCase{"SET k \"a\\\"\r\n", "Protocol error: unbalanced quotes in request"},
+	}
+
+	for _, c := range cases {
+		p := newLayout()
+		end := parseBatch(c.input.Bytes(), mut p)
+		e := expect.IsSome(end.failure)
+		expect.True(e.IsProtocol())
+		expect.Equal(ref e.Error(), ref c.message)
+		expect.Equal(ref end.consumed, ref 0)
+		expect.Empty(ref p.entries)
+		expect.Empty(ref p.spans)
+	}
+}
+
+// A protocol error after whole commands stops the batch there: the
+// commands before it are read, to be run before the client is told.
+func TestParseErrorAfterCommands() {
+	input := "*1\r\n$4\r\nPING\r\nGET \"k\r\n"
+	p := newLayout()
+	end := parseBatch(input.Bytes(), mut p)
+	expect.Equal(ref end.consumed, ref 14)
+	expect.Equal(ref expect.IsSome(end.failure).Error(), "Protocol error: unbalanced quotes in request")
+	batch := Commands{input: input.Bytes(), layout: ref p}
+	expect.Equal(ref render(ref batch), "PING")
+}
+
+// A line a server waits for is bounded: past the bound with no end in
+// sight it is refused, in Redis's words for each kind of line.
+func TestParseLongLines() {
+	long := strings.Repeat("a", maxLineLength+1) ?? ""
+
+	for _, c := range []refusedCase{
+		refusedCase{long.Clone(), "Protocol error: too big inline request"},
+		refusedCase{"*" + long.Clone(), "Protocol error: too big mbulk count string"},
+		refusedCase{"*1\r\n$" + long.Clone(), "Protocol error: too big bulk count string"},
+	} {
+		p := newLayout()
+		end := parseBatch(c.input.Bytes(), mut p)
+		expect.Equal(ref expect.IsSome(end.failure).Error(), ref c.message)
+	}
+
+	almost := strings.Repeat("a", maxLineLength-1) ?? ""
+	p := newLayout()
+	end := parseBatch(almost.Bytes(), mut p)
+	expect.True(end.failure.IsNone())
+	expect.Equal(ref end.consumed, ref 0)
+}
+
+// An inline command's raw form is the command written again as RESP.
+func TestInlineRaw() {
+	input := "SET k \"a b\"\r\n"
+	p := newLayout()
+	_ = parseBatch(input.Bytes(), mut p)
+	batch := Commands{input: input.Bytes(), layout: ref p}
+	cmd := expect.IsSome(batch.Command(0))
+	expect.Equal(cmd.Raw().Text(), "*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$3\r\na b\r\n")
+	sent := "*1\r\n$4\r\nPING\r\n"
+	q := newLayout()
+	_ = parseBatch(sent.Bytes(), mut q)
+	resp := Commands{input: sent.Bytes(), layout: ref q}
+	expect.Equal(expect.IsSome(resp.Command(0)).Raw().Text(), ref sent)
+}
+
+// Parse reads one command, and says when the bytes hold less or more.
+func TestParse() {
+	parsed := expect.IsOk(Parse("*2\r\n$3\r\nGET\r\n$1\r\nk\r\n".Bytes()))
+	expect.Equal(ref renderCommand(ref parsed.Command()), "GET,k")
+	inline := expect.IsOk(Parse("\r\nGET k\r\n".Bytes()))
+	expect.Equal(ref renderCommand(ref inline.Command()), "GET,k")
+	expect.True(expect.IsErr(Parse("*2\r\n$3\r\nGET\r\n".Bytes())).Kind() == Incomplete)
+	expect.True(expect.IsErr(Parse("".Bytes())).Kind() == Incomplete)
+	expect.True(expect.IsErr(Parse("\r\n".Bytes())).Kind() == Incomplete)
+	more := expect.IsErr(Parse("PING\r\nPING\r\n".Bytes()))
+	expect.True(more.Kind() == TooMuchData)
+	expect.Equal(ref more.Error(), "too much data")
+	expect.Equal(ref expect.IsErr(Parse("*1\r\n$4\r\nPING\r\n+".Bytes())).Error(), "too much data")
+	expect.True(expect.IsErr(Parse("*0\r\n".Bytes())).IsProtocol())
+}
+
+// ReadNextCommand reads each form a server may be sent, a Tile38 frame
+// among them, and gives a command of no argument for an empty array or
+// line, where a server skips them.
+func TestReadNextCommand() {
+	cases := []batchCase{
+		batchCase{"*2\r\n$3\r\nGET\r\n$1\r\nk\r\nrest", "GET,k", 20},
+		batchCase{"*0\r\n", "", 4},
+		batchCase{"GET k\r\nrest", "GET,k", 7},
+		batchCase{"\r\n", "", 2},
+		batchCase{"$8 GET a  b\r\n", "GET,a,b", 13},
+		batchCase{"$8 {\"a\": 1}\r\n", "{\"a\": 1}", 13},
+		batchCase{"$20 SET k i STRING \"a b\"\r\n", "SET,k,i,STRING,a b", 26},
+		batchCase{"$9 GET \"a b\"\r\n", "GET,\"a,b\"", 14},
+	}
+
+	for _, c := range cases {
+		next := expect.IsSome(expect.IsOk(ReadNextCommand(c.input.Bytes())))
+		cmd := next.Command()
+		expect.Equal(ref renderCommand(ref cmd), ref c.commands)
+		expect.Equal(ref (len(c.input) - len(next.Rest())), ref c.consumed)
+	}
+
+	expect.True(expect.IsSome(expect.IsOk(ReadNextCommand("*1\r\n$4\r\nPING\r\n".Bytes()))).Kind() == Redis)
+	expect.True(expect.IsSome(expect.IsOk(ReadNextCommand("PING\r\n".Bytes()))).Kind() == Telnet)
+	expect.True(expect.IsSome(expect.IsOk(ReadNextCommand("$4 PING\r\n".Bytes()))).Kind() == Tile38)
+
+	for _, short := range []string{"", "*2\r\n$3\r\nGET\r\n", "GET", "$9 GET", "$9"} {
+		expect.IsNone(expect.IsOk(ReadNextCommand(short.Bytes())))
+	}
+
+	for _, bad := range []string{"$x GET\r\n", "$-1 \r\n", "$3 GETX\r\n", "*1\r\n$-1\r\n"} {
+		expect.True(expect.IsErr(ReadNextCommand(bad.Bytes())).IsProtocol())
+	}
+
+	expect.Equal(ref expect.IsErr(ReadNextCommand("$x GET\r\n".Bytes())).Error(), "Protocol error: invalid message")
+}
+
+// render writes a batch's commands, each's arguments joined by a comma
+// and the commands by a semicolon.
+func render(batch ref Commands) string {
+	out := []byte{}
+
+	for cmd := range batch.Iter() {
+		if len(out) > 0 {
+			out.Extend(commandSeparator.Bytes())
+		}
+
+		out.Extend(renderCommand(ref cmd).Bytes())
+	}
+
+	return out.Text().Clone()
+}
+
+// renderCommand writes a command's arguments joined by a comma, so
+// that an empty last argument shows as a comma at the end.
+func renderCommand(cmd ref Command) string {
+	out := []byte{}
+
+	for i, arg := range cmd.Args().Enumerate() {
+		if i > 0 {
+			out.Extend(argumentSeparator.Bytes())
+		}
+
+		out.Extend(arg)
+	}
+
+	return out.Text().Clone()
+}

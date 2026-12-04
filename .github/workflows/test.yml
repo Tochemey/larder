@@ -1,0 +1,58 @@
+# Copyright (c) 2026 Arsene Gandote
+# Use of this source code is governed by the MIT License
+# that can be found in the LICENSE file.
+
+# Every package of the module is checked and tested, and the server
+# built, on each pull request, never on a push to main, which takes
+# changes through a pull request held up to date with it, with the
+# Snello release SNELLO_VERSION names, installed as a developer
+# installs it; the runners' own clang builds through it. Linux on both
+# processors and macOS on arm64. A newer Snello is taken by raising
+# SNELLO_VERSION here and the snello line of snello.mod, in a pull
+# request of its own.
+name: Tests
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+env:
+  SNELLO_VERSION: 0.1.0-beta.1
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: snello test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Snello ${{ env.SNELLO_VERSION }}
+        run: |
+          # The release's own install script, from its tag: the archive
+          # checked against the release's SHA256SUMS, the binary put
+          # where the next steps find it.
+          curl -fsSL --proto '=https' "https://raw.githubusercontent.com/snello-lang/snello/v$SNELLO_VERSION/release/install.sh" | SNELLO_INSTALL="$RUNNER_TEMP/bin" sh
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - name: snello version
+        run: snello version
+      - name: make check
+        run: make check
+      - name: make test
+        run: make test
+      - name: make build
+        run: make build

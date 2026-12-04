@@ -1,0 +1,419 @@
+// Copyright (c) 2026 Arsene Gandote
+// Use of this source code is governed by the MIT License
+// that can be found in the LICENSE file.
+
+package larder
+
+import (
+	"io"
+	"net"
+	"sync"
+	"task"
+	"time"
+)
+
+// The networks a server listens on: TCP on both families, on IPv4 or
+// IPv6 alone, and a Unix socket, which the address names by its path.
+const tcpNetwork = "tcp"
+const tcp4Network = "tcp4"
+const tcp6Network = "tcp6"
+const unixNetwork = "unix"
+
+// The host a TCP network on one family listens on when the address
+// names none: every address of that family.
+const everyIPv4 = "0.0.0.0"
+const everyIPv6 = "::"
+
+// How long the accept loop waits after an accept fails, doubling from
+// the first wait to the last, so that a failure that lasts, a process
+// out of descriptors, does not spin.
+const acceptWaitFirst = 5 * time.Millisecond
+const acceptWaitMost = time.Second
+
+// What a refused network and a protocol error's reply say.
+const unknownNetworkText = "unknown network "
+const genericReplyKind = "ERR "
+
+// A Handler serves the commands of a server's connections: ServeRESP
+// is called for each command, in the order a connection sent them, with
+// the connection to answer on. One handler serves every connection, at
+// once, so what it changes is held in sync's types. Its other methods
+// have defaults:
+//
+//   - Accept is called as a connection is accepted, and false closes it,
+//     with no Closed;
+//   - Closed is called as a connection ends: None when the client
+//     ended it or the handler closed it, else what ended it, a protocol
+//     error, a read that failed, the idle timeout;
+//   - Detached is given a connection the handler detached, and closes
+//     it unless taken;
+//   - AcceptError is told an accept that failed, after which the server
+//     goes on accepting.
+trait Handler<C>: Send {
+	func (h ref Self) ServeRESP(conn mut Conn<C>, cmd ref Command)
+
+	func (h ref Self) Accept(conn mut Conn<C>) bool { return true }
+
+	func (h ref Self) Closed(conn mut Conn<C>, reason Failure?) {}
+
+	func (h ref Self) Detached(conn DetachedConn<C>) {}
+
+	func (h ref Self) AcceptError(e ref io.Error) {}
+}
+
+// A Server serves a Handler's commands on a network and an address. It
+// is a handle: a clone is the same server, so one task serves while
+// another closes it.
+//
+//	server := larder.NewServer(":6380", store)
+//	spawn func(s larder.Server<Store, ()>) { s.ListenAndServe() }(server.Clone())
+//	server.Close()?
+struct Server<H: Handler<C>, C> impl Clone {
+	network string
+	address string
+	handler sync.Arc<H>
+	shared  sync.Arc<sync.Mutex<serverState>>
+}
+
+// A serverState is what a server's clones share: the address it
+// listens on, the idle time it closes connections after, the group its
+// tasks are in, and whether it was closed.
+struct serverState {
+	addr    string?
+	idle    time.Duration
+	group   task.Group?
+	serving bool
+	closed  bool
+}
+
+// A listener is what a server accepts connections from.
+enum listener {
+	TCP(net.Listener)
+	Unix(net.UnixListener)
+}
+
+// An idleReader reads a connection, its read deadline set to idle
+// from each read, so that a client that sends nothing for that long
+// ends its connection.
+struct idleReader impl io.Reader {
+	socket mut net.Conn
+	idle   time.Duration
+}
+
+// ListenAndServe serves handler's commands on TCP at address,
+// "host:port" or ":6380" for every address, until the server ends; it
+// fails when it cannot listen.
+func ListenAndServe<H: Handler<C>, C>(address ref string, handler H) Result<(), io.Error> {
+	return NewServer<H, C>(address, handler).ListenAndServe()
+}
+
+// ListenAndServeNetwork serves handler's commands on network, "tcp",
+// "tcp4", "tcp6" or "unix", at address, a Unix socket's path for unix.
+func ListenAndServeNetwork<H: Handler<C>, C>(network ref string, address ref string, handler H) Result<(), io.Error> {
+	return NewServerNetwork<H, C>(network, address, handler).ListenAndServe()
+}
+
+// Serve serves handler's commands on a TCP listener, which it takes.
+func Serve<H: Handler<C>, C>(l net.Listener, handler H) Result<(), io.Error> {
+	return NewServer<H, C>(l.Addr(), handler).Serve(l)
+}
+
+// ServeUnix serves handler's commands on a Unix socket's listener,
+// which it takes.
+func ServeUnix<H: Handler<C>, C>(l net.UnixListener, handler H) Result<(), io.Error> {
+	return NewServerNetwork<H, C>(unixNetwork, l.Addr(), handler).ServeUnix(l)
+}
+
+// NewServer returns a server of handler's commands on TCP at address,
+// which ListenAndServe starts.
+func NewServer<H: Handler<C>, C>(address ref string, handler H) Server<H, C> {
+	return NewServerNetwork<H, C>(tcpNetwork, address, handler)
+}
+
+// NewServerNetwork returns a server of handler's commands on network at
+// address.
+func NewServerNetwork<H: Handler<C>, C>(network ref string, address ref string, handler H) Server<H, C> {
+	state := serverState{addr: None, idle: 0, group: None, serving: false, closed: false}
+	return Server<H, C>{network: network.Clone(), address: address.Clone(), handler: sync.NewArc(handler), shared: sync.NewArc(sync.NewMutex(state))}
+}
+
+// ListenAndServe listens and serves until the server is closed, and
+// fails when it cannot listen.
+func (s ref Server<H, C>) ListenAndServe() Result<(), io.Error> {
+	l := listen(ref s.network, ref s.address)?
+	return s.serveListener(l)
+}
+
+// ListenServeAndSignal listens, sends signal the listen's outcome, and
+// serves until the server is closed, as ListenAndServe does: a caller
+// waits on the channel to know the server is listening.
+func (s ref Server<H, C>) ListenServeAndSignal(signal chan Result<(), io.Error>) Result<(), io.Error> {
+	match listen(ref s.network, ref s.address) {
+		Ok(l) => {
+			signal <- Ok(())
+			return s.serveListener(l)
+		},
+		Err(e) => {
+			signal <- Err(e.Clone())
+			return Err(e)
+		},
+	}
+}
+
+// Serve serves on a TCP listener until the server is closed.
+func (s ref Server<H, C>) Serve(l net.Listener) Result<(), io.Error> {
+	return s.serveListener(TCP(l))
+}
+
+// ServeUnix serves on a Unix socket's listener until the server is
+// closed.
+func (s ref Server<H, C>) ServeUnix(l net.UnixListener) Result<(), io.Error> {
+	return s.serveListener(Unix(l))
+}
+
+// Close stops the server: it stops accepting, and every connection's
+// read ends, its Closed told why; ListenAndServe then returns. It fails
+// with a Failure of Kind NotServing when the server is not serving.
+func (s ref Server<H, C>) Close() Result<(), Failure> {
+	guard := s.shared.Get().Lock()
+	state := guard.Get()
+
+	if !state.serving {
+		return Err(failureOf(NotServing, notServingText))
+	}
+
+	state.closed = true
+
+	if group := state.group {
+		group.Cancel()
+	}
+
+	return Ok(())
+}
+
+// Addr returns the address the server listens on, the port the system
+// chose among it, or None before it listens.
+func (s ref Server<H, C>) Addr() string? {
+	guard := s.shared.Get().Lock()
+
+	if addr := guard.Get().addr {
+		return Some(addr.Clone())
+	}
+
+	return None
+}
+
+// SetIdleClose closes a connection that sends nothing for d, its Closed
+// told of the timeout; zero, the default, never does. It holds for the
+// connections accepted after it.
+func (s ref Server<H, C>) SetIdleClose(d time.Duration) {
+	guard := s.shared.Get().Lock()
+	guard.Get().idle = d
+}
+
+// Clone returns a handle on the same server.
+func (s ref Server<H, C>) Clone() Server<H, C> {
+	return Server<H, C>{network: s.network.Clone(), address: s.address.Clone(), handler: s.handler.Clone(), shared: s.shared.Clone()}
+}
+
+// serveListener accepts connections from l in a task of the server's
+// group, each served by a task of its own, until the group is
+// cancelled, and returns once every task has ended.
+func (s ref Server<H, C>) serveListener(l listener) Result<(), io.Error> {
+	addr := l.addr()
+	done := sync.NewWaitGroup()
+	group := task.NewGroup()
+
+	done.Add(1)
+	group.Add(spawn acceptLoop<H, C>(l, s.handler.Clone(), s.shared.Clone(), done.Clone()))
+
+	{
+		guard := s.shared.Get().Lock()
+		state := guard.Get()
+		state.addr = Some(addr)
+		state.serving = true
+
+		if state.closed {
+			group.Cancel()
+		}
+
+		state.group = Some(group)
+	}
+
+	done.Wait()
+
+	guard := s.shared.Get().Lock()
+	state := guard.Get()
+	state.group = None
+	state.serving = false
+
+	return Ok(())
+}
+
+// accept waits for the next connection.
+func (l mut listener) accept() Result<net.Conn, io.Error> {
+	return match l {
+		TCP(tcp) => tcp.Accept(),
+		Unix(unix) => unix.Accept(),
+	}
+}
+
+// addr returns the address the listener listens on.
+func (l ref listener) addr() string {
+	return match l {
+		TCP(tcp) => tcp.Addr().Clone(),
+		Unix(unix) => unix.Addr().Clone(),
+	}
+}
+
+// Read reads the connection, its deadline set first.
+func (r mut idleReader) Read(buf mut []byte) Result<int, io.Error> {
+	if r.idle > 0 {
+		r.socket.SetReadDeadline(time.Now().Add(r.idle))?
+	}
+
+	return r.socket.Read(mut buf)
+}
+
+// listen listens on network at address.
+func listen(network ref string, address ref string) Result<listener, io.Error> {
+	if *network == unixNetwork {
+		return Ok(Unix(net.ListenUnix(address)?))
+	}
+
+	isTCP := *network == tcpNetwork || *network == tcp4Network || *network == tcp6Network
+
+	if !isTCP {
+		return Err(io.NewError("listen", network.Clone(), unknownNetworkText+network.Clone(), io.Other))
+	}
+
+	host, service := match net.SplitHostPort(address) {
+		Ok(parts) => parts,
+		Err(e) => return Err(io.NewError("listen", address.Clone(), e.Error(), io.Other)),
+	}
+
+	port := net.LookupPort(tcpNetwork, service)?
+
+	everyHost := match {
+		*network == tcp4Network => everyIPv4,
+		*network == tcp6Network => everyIPv6,
+		_ => "",
+	}
+
+	return Ok(TCP(net.Listen(if host.Len() == 0 { ref everyHost } else { host }, port)?))
+}
+
+// acceptLoop accepts connections until its group is cancelled, serving
+// each in a task of its own, which the group's cancel reaches too, and
+// waits after an accept that fails, longer each time it fails again.
+func acceptLoop<H: Handler<C>, C>(l listener, handler sync.Arc<H>, shared sync.Arc<sync.Mutex<serverState>>, done sync.WaitGroup) {
+	defer done.Done()
+	wait := 0 * time.Millisecond
+
+	for {
+		match l.accept() {
+			Ok(socket) => {
+				wait = 0
+				idle := shared.Get().Lock().Get().idle
+
+				done.Add(1)
+				spawn serveConn<H, C>(socket, handler.Clone(), idle, done.Clone())
+			},
+			Err(e) => {
+				if e.Kind() == io.Cancelled || task.Cancelled() {
+					return
+				}
+
+				handler.Get().AcceptError(ref e)
+				wait = if wait == 0 { acceptWaitFirst } else { min(2*wait, acceptWaitMost) }
+				time.Sleep(wait)
+			},
+		}
+	}
+}
+
+// serveConn serves one connection until it ends, and tells the handler
+// why: it reads a batch of commands, runs each, flushes their replies,
+// and reads again.
+func serveConn<H: Handler<C>, C>(socket net.Conn, shared sync.Arc<H>, idle time.Duration, done sync.WaitGroup) {
+	defer done.Done()
+	handler := shared.Get()
+	conn := Conn<C>{out: []byte{}, socket: socket, context: None, closing: false, detaching: false, skipping: false, readBuffer: 0}
+
+	if !handler.Accept(mut conn) {
+		return
+	}
+
+	input := newCommandBuffer()
+	reason := serveCommands(handler, mut conn, mut input, idle)
+
+	if !conn.detaching {
+		handler.Closed(mut conn, reason)
+		return
+	}
+
+	handler.Closed(mut conn, Some(failureOf(Detached, detachedText)))
+	handler.Detached(DetachedConn<C>{out: conn.out, socket: conn.socket, input: input, context: conn.context})
+}
+
+// serveCommands runs the connection's commands, a batch at a time,
+// until the client ends it, the handler closes or detaches it, or a
+// read, a write or the protocol fails, and returns why it ended: None
+// for the client's end or the handler's close. A protocol error is
+// told to the client before the connection ends.
+func serveCommands<H: Handler<C>, C>(handler ref H, conn mut Conn<C>, input mut commandBuffer, idle time.Duration) Failure? {
+	for {
+		if conn.readBuffer > 0 {
+			input.reserve(conn.readBuffer)
+			conn.readBuffer = 0
+		}
+
+		reader := idleReader{socket: mut conn.socket, idle: idle}
+
+		if failure := input.readBatch(mut reader).Err() {
+			return endOf(conn, failure)
+		}
+
+		count := len(input.layout.entries)
+
+		for i := 0; i < count; i++ {
+			cmd := Command{input: ref input.buf[input.start:input.filled], layout: ref input.layout, index: i}
+			handler.ServeRESP(mut conn, ref cmd)
+			input.next = i + 1
+
+			if conn.closing || conn.detaching || conn.skipping {
+				break
+			}
+		}
+
+		conn.skipping = false
+
+		if conn.detaching {
+			return None
+		}
+
+		if failure := flushReplies(mut conn.socket, mut conn.out).Err() {
+			return Some(streamError(failure))
+		}
+
+		if conn.closing {
+			return None
+		}
+	}
+}
+
+// endOf returns why a connection whose read failed ends: None for the
+// client's end, and the failure else, a protocol error's told to the
+// client first.
+func endOf<C>(conn mut Conn<C>, failure Failure) Failure? {
+	if failure.kind == Ended {
+		return None
+	}
+
+	if failure.IsProtocol() {
+		AppendError(mut conn.out, ref (genericReplyKind + failure.Error()))
+		_ = flushReplies(mut conn.socket, mut conn.out)
+	}
+
+	return Some(failure)
+}

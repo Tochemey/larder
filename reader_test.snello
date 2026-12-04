@@ -1,0 +1,102 @@
+// Copyright (c) 2026 Arsene Gandote
+// Use of this source code is governed by the MIT License
+// that can be found in the LICENSE file.
+
+package larder
+
+import (
+	"expect"
+	"io"
+	"strings"
+)
+
+// A trickle is an io.Reader that gives its text a few bytes a read,
+// then ends, or fails when broken is set.
+struct trickle impl io.Reader {
+	text   []byte
+	at     int
+	step   int
+	broken bool
+}
+
+func (t mut trickle) Read(buf mut []byte) Result<int, io.Error> {
+	if t.at >= len(t.text) {
+		if t.broken {
+			return Err(io.NewError("read", "", "connection reset", io.Reset))
+		}
+
+		return Ok(0)
+	}
+
+	n := min(min(t.step, len(buf)), len(t.text)-t.at)
+	_ = buf.Copy(ref t.text[t.at : t.at+n])
+	t.at += n
+
+	return Ok(n)
+}
+
+// Commands that come a few bytes at a time are read whole, one at a
+// time, across as many reads as they take, and the stream's end
+// between commands is Ended.
+func TestReadCommand() {
+	r := NewReader(trickleOf("*2\r\n$3\r\nGET\r\n$1\r\nk\r\nPING\r\n\r\n*1\r\n$4\r\nQUIT\r\n", 3, false))
+	names := []string{}
+
+	for {
+		match r.ReadCommand() {
+			Ok(cmd) => names.Push(renderCommand(ref cmd)),
+			Err(e) => {
+				expect.True(e.Kind() == Ended)
+				break
+			},
+		}
+	}
+
+	expect.EqualSlice(ref names, ref []string{"GET,k", "PING", "QUIT"})
+}
+
+// ReadCommands gives every whole command a read brings as one batch.
+func TestReadCommands() {
+	r := NewReader(trickleOf("PING\r\nPING\r\n*1\r\n$4\r\nPING\r\n", 1000, false))
+	batch := expect.IsOk(r.ReadCommands())
+	expect.Equal(ref batch.Len(), ref 3)
+	expect.True(expect.IsErr(r.ReadCommands()).Kind() == Ended)
+}
+
+// The stream's end inside a command is Incomplete, a read that fails is
+// Stream with its io.Error, and bytes that are no command are Protocol
+// once the commands before them are given.
+func TestReaderFailures() {
+	cut := NewReader(trickleOf("*2\r\n$3\r\nGET\r\n", 4, false))
+	expect.True(expect.IsErr(cut.ReadCommand()).Kind() == Incomplete)
+
+	broken := NewReader(trickleOf("PING\r\n", 100, true))
+	_ = expect.IsOk(broken.ReadCommand())
+	failure := expect.IsErr(broken.ReadCommand())
+	expect.True(failure.Kind() == Stream)
+	expect.True(expect.IsSome(failure.Cause()).Kind() == io.Reset)
+
+	bad := NewReader(trickleOf("PING\r\n*0\r\n", 100, false))
+	expect.EqualText(ref renderCommand(ref expect.IsOk(bad.ReadCommand())), "PING")
+	expect.Equal(ref expect.IsErr(bad.ReadCommand()).Error(), "Protocol error: invalid multibulk length")
+}
+
+// A command larger than the buffer grows it, and the buffer goes back
+// to its first size once the large command is taken.
+func TestReaderGrows() {
+	value := strings.Repeat("v", 3*readBufferStart) ?? ""
+	sent := "SET k " + value.Clone() + "\r\nPING\r\n"
+	r := NewReader(trickleOf(ref sent, 1000, false))
+
+	big := expect.IsOk(r.ReadCommand())
+	expect.Equal(ref len(expect.IsSome(big.Arg(2))), ref len(value))
+
+	expect.EqualText(ref renderCommand(ref expect.IsOk(r.ReadCommand())), "PING")
+	expect.True(expect.IsErr(r.ReadCommand()).Kind() == Ended)
+	expect.Equal(ref len(r.input.buf), ref readBufferStart)
+}
+
+// trickleOf returns a reader of text, step bytes a read.
+func trickleOf(text ref string, step int, broken bool) trickle {
+	return trickle{text: text.Bytes().Clone(), at: 0, step: step, broken: broken}
+}

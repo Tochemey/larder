@@ -1,0 +1,156 @@
+// Copyright (c) 2026 Arsene Gandote
+// Use of this source code is governed by the MIT License
+// that can be found in the LICENSE file.
+
+package larder
+
+import "io"
+
+// How large a read buffer starts, which it doubles from when a batch of
+// commands does not fit in it, and goes back to once it is drained.
+const readBufferStart = 4096
+
+// A Reader reads the commands of a stream, a batch at a time: as many
+// as one read brings. What it returns is lent from its buffer until the
+// next read.
+//
+//	r := larder.NewReader(conn)
+//	cmd := r.ReadCommand()?
+struct Reader<R: io.Reader> {
+	r     R
+	input commandBuffer
+}
+
+// A commandBuffer holds the bytes read of a stream and the layout of
+// the batch of commands they hold, both reused from batch to batch: a
+// Reader's and a connection's.
+struct commandBuffer {
+	buf    []byte
+	filled int
+	start  int
+	taken  int
+	next   int
+	layout layout
+}
+
+// NewReader returns a Reader of the commands r sends, which it takes.
+func NewReader<R: io.Reader>(r R) Reader<R> {
+	return Reader<R>{r: r, input: newCommandBuffer()}
+}
+
+// ReadCommands returns the next batch of commands: every whole command
+// the stream has sent and the last batch did not hold, reading until
+// there is one. An empty line is skipped. It fails with a Failure of
+// Kind Ended when the stream ends between commands, Incomplete when it
+// ends inside one, Protocol for bytes that are no command, after the
+// commands before them were given, and Stream when a read fails.
+func (r mut Reader<R>) ReadCommands() Result<Commands, Failure> {
+	r.input.readBatch(mut r.r)?
+	r.input.next = len(r.input.layout.entries)
+
+	return Ok(r.input.batch())
+}
+
+// ReadCommand returns the next command, from the batch read last or a
+// new one, failing as ReadCommands does.
+func (r mut Reader<R>) ReadCommand() Result<Command, Failure> {
+	return r.input.readCommand(mut r.r)
+}
+
+// batch returns a view of the batch the buffer holds.
+func (b ref commandBuffer) batch() Commands {
+	return Commands{input: ref b.buf[b.start:b.filled], layout: ref b.layout}
+}
+
+// readCommand returns the next command of the batch it holds, reading a
+// new batch from r when it has none left.
+func (b mut commandBuffer) readCommand<R: io.Reader>(r mut R) Result<Command, Failure> {
+	if b.next >= len(b.layout.entries) {
+		b.readBatch(mut r)?
+	}
+
+	b.next++
+	return Ok(Command{input: ref b.buf[b.start:b.filled], layout: ref b.layout, index: b.next - 1})
+}
+
+// reserve grows the buffer to size bytes at least, keeping what it
+// holds, as a connection's SetReadBuffer asks.
+func (b mut commandBuffer) reserve(size int) {
+	if size <= len(b.buf) {
+		return
+	}
+
+	bigger := make([]byte, size)
+	_ = bigger.Copy(ref b.buf[0:b.filled])
+	b.buf = bigger
+}
+
+// readBatch drops the batch before and reads from r until the buffer
+// holds a batch of whole commands, or fails.
+func (b mut commandBuffer) readBatch<R: io.Reader>(r mut R) Result<(), Failure> {
+	b.start += b.taken
+	b.taken = 0
+	b.next = 0
+	b.layout.clear()
+
+	for {
+		if b.filled > b.start {
+			end := parseBatch(ref b.buf[b.start:b.filled], mut b.layout)
+
+			if len(b.layout.entries) > 0 {
+				b.taken = end.consumed
+				return Ok(())
+			}
+
+			if failure := end.failure {
+				return Err(failure)
+			}
+
+			b.start += end.consumed // empty lines, skipped
+		}
+
+		b.fill(mut r)?
+	}
+}
+
+// fill reads from r what it sends next into the buffer, after the
+// bytes not yet taken, which it first moves to the buffer's start, and
+// doubles the buffer when they fill it.
+func (b mut commandBuffer) fill<R: io.Reader>(r mut R) Result<(), Failure> {
+	b.compact()
+
+	if b.filled == len(b.buf) {
+		b.reserve(2 * len(b.buf))
+	}
+
+	n := match r.Read(mut b.buf[b.filled:]) {
+		Ok(n) => n,
+		Err(e) => return Err(streamError(e)),
+	}
+
+	if n == 0 {
+		return Err(if b.filled == b.start { failureOf(Ended, endedText) } else { incompleteError() })
+	}
+
+	b.filled += n
+	return Ok(())
+}
+
+// compact moves the bytes not yet taken to the start of the buffer, and
+// lets a buffer a large batch grew go once it is drained.
+func (b mut commandBuffer) compact() {
+	match {
+		b.start == b.filled && len(b.buf) > readBufferStart => b.buf = make([]byte, readBufferStart),
+		b.start > 0 => b.buf.CopyWithin(b.start, b.filled),
+		_ => {},
+	}
+
+	b.filled -= b.start
+	b.start = 0
+}
+
+// newCommandBuffer returns an empty buffer of the size a read buffer
+// starts at.
+func newCommandBuffer() commandBuffer {
+	return commandBuffer{buf: make([]byte, readBufferStart), filled: 0, start: 0, taken: 0, next: 0, layout: newLayout()}
+}

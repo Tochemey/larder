@@ -1,0 +1,125 @@
+// Copyright (c) 2026 Arsene Gandote
+// Use of this source code is governed by the MIT License
+// that can be found in the LICENSE file.
+
+package store
+
+import (
+	"expect"
+	"math"
+)
+
+// Add says what it did, as its condition lets it, and refuses a score
+// that is not a number.
+func TestSortedAdd() {
+	set := NewSortedSet()
+
+	expect.True(expect.IsOk(set.Add("a".Bytes(), 1, Always)) == Added)
+	expect.True(expect.IsOk(set.Add("a".Bytes(), 1, Always)) == Unchanged)
+	expect.True(expect.IsOk(set.Add("a".Bytes(), 2, Always)) == Updated)
+	expect.True(expect.IsOk(set.Add("a".Bytes(), 3, IfAbsent)) == Skipped)
+	expect.True(expect.IsOk(set.Add("b".Bytes(), 3, IfPresent)) == Skipped)
+	expect.True(expect.IsErr(set.Add("c".Bytes(), math.NaN(), Always)) == NotFloat)
+
+	expect.Equal(ref set.Len(), ref 1)
+	expect.True(expect.IsSome(set.Score("a".Bytes())) == 2)
+	expect.True(set.Score("b".Bytes()).IsNone())
+}
+
+// Members are in order of score, and of their bytes for equal scores;
+// a rank counts the members before.
+func TestSortedRank() {
+	set := NewSortedSet()
+	_ = expect.IsOk(set.Add("c".Bytes(), 1, Always))
+	_ = expect.IsOk(set.Add("b".Bytes(), 1, Always))
+	_ = expect.IsOk(set.Add("a".Bytes(), 2, Always))
+	_ = expect.IsOk(set.Add("z".Bytes(), math.Inf(-1), Always))
+
+	expect.Equal(ref expect.IsSome(set.Rank("z".Bytes())), ref 0)
+	expect.Equal(ref expect.IsSome(set.Rank("b".Bytes())), ref 1)
+	expect.Equal(ref expect.IsSome(set.Rank("c".Bytes())), ref 2)
+	expect.Equal(ref expect.IsSome(set.Rank("a".Bytes())), ref 3)
+	expect.True(set.Rank("missing".Bytes()).IsNone())
+}
+
+// Increment adds to a score, a new member starting at 0, and refuses a
+// sum that is not a number.
+func TestSortedIncrement() {
+	set := NewSortedSet()
+
+	expect.True(expect.IsOk(set.Increment("a".Bytes(), 2.5)) == 2.5)
+	expect.True(expect.IsOk(set.Increment("a".Bytes(), -1)) == 1.5)
+
+	_ = expect.IsOk(set.Add("big".Bytes(), math.Inf(1), Always))
+	expect.True(expect.IsErr(set.Increment("big".Bytes(), math.Inf(-1))) == NotANumber)
+	expect.True(expect.IsSome(set.Score("big".Bytes())) == math.Inf(1))
+}
+
+// Remove takes a member out, and reports one that was not there.
+func TestSortedRemove() {
+	set := NewSortedSet()
+	_ = expect.IsOk(set.Add("a".Bytes(), 1, Always))
+
+	expect.True(set.Remove("a".Bytes()))
+	expect.False(set.Remove("a".Bytes()))
+	expect.Equal(ref set.Len(), ref 0)
+}
+
+// Range counts ranks as Redis's ZRANGE does: negative ones from the
+// end, and ranks outside the set held to it.
+func TestSortedRange() {
+	set := NewSortedSet()
+	for _, name := range []string{"a", "b", "c", "d"} {
+		_ = expect.IsOk(set.Add(name.Bytes(), 1, Always))
+	}
+
+	expect.EqualText(ref membersOf(set.Range(0, -1)), "abcd")
+	expect.EqualText(ref membersOf(set.Range(1, 2)), "bc")
+	expect.EqualText(ref membersOf(set.Range(-2, -1)), "cd")
+	expect.EqualText(ref membersOf(set.Range(-100, 100)), "abcd")
+	expect.EqualText(ref membersOf(set.Range(3, 1)), "")
+	expect.EqualText(ref membersOf(set.Range(10, 20)), "")
+}
+
+// ChangeSorted makes a set for a missing key, takes out a set left
+// empty, and refuses a key that holds a string; ReadSorted lends it.
+func TestStoreSorted() {
+	keys := New(4)
+
+	_ = expect.IsOk(keys.ChangeSorted("z".Bytes(), true, func(set mut SortedSet) { _ = set.Add("a".Bytes(), 1, Always) }))
+	expect.True(expect.IsSome(keys.KindOf("z".Bytes())) == Sorted)
+	expect.EqualText(Sorted.Name(), "zset")
+
+	size := 0
+	expect.True(expect.IsOk(keys.ReadSorted("z".Bytes(), func(set ref SortedSet) { size = set.Len() })))
+	expect.Equal(ref size, ref 1)
+
+	_ = expect.IsOk(keys.ChangeSorted("z".Bytes(), true, func(set mut SortedSet) { _ = set.Remove("a".Bytes()) }))
+	expect.False(keys.Exists("z".Bytes()))
+
+	_ = expect.IsOk(keys.ChangeSorted("none".Bytes(), true, func(set mut SortedSet) {}))
+	expect.False(keys.Exists("none".Bytes()))
+
+	called := false
+	expect.False(expect.IsOk(keys.ChangeSorted("none".Bytes(), false, func(set mut SortedSet) { called = true })))
+	expect.False(called)
+	expect.False(expect.IsOk(keys.ReadSorted("none".Bytes(), func(set ref SortedSet) {})))
+
+	_ = expect.IsOk(keys.Set("s".Bytes(), "v".Bytes(), SetOptions{}))
+	expect.True(expect.IsErr(keys.ChangeSorted("s".Bytes(), true, func(set mut SortedSet) {})) == WrongKind)
+	expect.True(expect.IsErr(keys.ReadSorted("s".Bytes(), func(set ref SortedSet) {})) == WrongKind)
+
+	_ = expect.IsOk(keys.ChangeSorted("z".Bytes(), true, func(set mut SortedSet) { _ = set.Add("a".Bytes(), 1, Always) }))
+	expect.True(expect.IsErr(keys.Length("z".Bytes())) == WrongKind)
+}
+
+// membersOf joins the members a range lends.
+func membersOf(walk RangeIter) string {
+	joined := []byte{}
+
+	for member, _ := range walk {
+		joined.Extend(member)
+	}
+
+	return joined.Text().Clone()
+}

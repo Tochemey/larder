@@ -1,0 +1,97 @@
+// Copyright (c) 2026 Arsene Gandote
+// Use of this source code is governed by the MIT License
+// that can be found in the LICENSE file.
+
+// Larder is a data store that speaks Redis's protocol: any Redis client
+// talks to it. It keeps strings, integers and sorted sets in memory,
+// each key with an expiry or none, and serves every connection on every
+// core.
+//
+//	larder --port 6379
+package main
+
+import (
+	"cli"
+	"fmt"
+	"net"
+	"os"
+	"os/signal"
+	"strconv"
+	"time"
+
+	"larder"
+	"store"
+)
+
+// How often the keys past their expiry that nobody reads are taken out.
+const sweepEvery = 100 * time.Millisecond
+
+// The network a Unix socket is listened on, and the one a host and port
+// are.
+const unixNetwork = "unix"
+const tcpNetwork = "tcp"
+
+// The status the program ends with when it cannot serve.
+const failedStatus = 1
+
+// Options is the server's command line.
+struct Options @cli.Help("Larder, a data store that speaks Redis's protocol.") {
+	Bind   string        = "127.0.0.1" @cli.Short('b') @cli.Help("the address to listen on; 0.0.0.0 for every one")
+	Port   int           = 6379        @cli.Short('p') @cli.Help("the port to listen on")
+	Unix   string                      @cli.Help("the path of a Unix socket to listen on, in place of the address and port")
+	Shards int           = 64          @cli.Help("how many shards the keys are spread over, taken up to a power of two")
+	Idle   time.Duration               @cli.Help("close a connection that sends nothing for this long; 0 never")
+}
+
+func main() {
+	options := match cli.Parse<Options>(ref os.Args) {
+		Ok(parsed) => parsed,
+		Err(mistake) => {
+			mistake.Exit()
+			return
+		},
+	}
+
+	keys := store.New(options.Shards)
+	spawn sweep(keys.Clone())
+
+	network, address := listenAddress(ref options)
+	service := larder.NewServerNetwork<server, client>(ref network, ref address, newServer(keys))
+	service.SetIdleClose(options.Idle)
+
+	stop := signal.Notify(signal.Interrupt, signal.Terminate)
+	spawn closeOnSignal(stop, service.Clone())
+
+	match service.ListenAndServe() {
+		Ok(_) => {},
+		Err(failure) => {
+			fmt.Fprintln(mut os.Stderr(), "larder:", failure)
+			os.Exit(failedStatus)
+		},
+	}
+}
+
+// listenAddress returns the network and the address the options name.
+func listenAddress(options ref Options) (string, string) {
+	if options.Unix.Len() > 0 {
+		return (unixNetwork.Clone(), options.Unix.Clone())
+	}
+
+	return (tcpNetwork.Clone(), net.JoinHostPort(ref options.Bind, ref strconv.Itoa(options.Port)))
+}
+
+// sweep takes out the keys past their expiry that nobody reads, as long
+// as the program runs.
+func sweep(keys store.Store) {
+	for {
+		time.Sleep(sweepEvery)
+		_ = keys.Sweep()
+	}
+}
+
+// closeOnSignal closes the server when the program is asked to end, so
+// that every connection is ended and told before it does.
+func closeOnSignal(stop <-chan signal.Signal, service larder.Server<server, client>) {
+	_ = <-stop
+	_ = service.Close()
+}

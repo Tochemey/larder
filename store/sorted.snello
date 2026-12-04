@@ -1,0 +1,181 @@
+// Copyright (c) 2026 Arsene Gandote
+// Use of this source code is governed by the MIT License
+// that can be found in the LICENSE file.
+
+package store
+
+// What Add did.
+enum Change impl Copy, Eq {
+	// Added is a member that was not in the set.
+	Added
+
+	// Updated is a member whose score changed.
+	Updated
+
+	// Unchanged is a member that had the score already.
+	Unchanged
+
+	// Skipped is a member the condition kept Add from writing.
+	Skipped
+}
+
+// ChangeSorted lends the sorted set under key to change, under its
+// shard's lock, so that what change does is one step for every other
+// task, and reports whether change was called. A key that is missing is
+// lent as an empty set when create is true, and change is not called
+// when it is false; a set left empty is taken out. It fails with
+// WrongKind when the key holds no sorted set. As with Get, change does
+// not call the Store.
+//
+//	keys.ChangeSorted(key, true, func(set mut store.SortedSet) { added = set.Add(member, 1.5, store.Always) })?
+func (s ref Store) ChangeSorted(key ref []byte, create bool, change func(set mut SortedSet)) Result<bool, Failure> {
+	guard := s.shardOf(key).Write()
+	shard := guard.Get()
+	shard.dropIfPast(key, s.clock)
+
+	if !shard.keys.Contains(key.Text()) {
+		if !create {
+			return Ok(false)
+		}
+
+		shard.put(key, entry{value: sorted(NewSortedSet()), deadline: noDeadline})
+	}
+
+	found := shard.keys.GetMut(key.Text()) ?? return Ok(false)
+	set := found.value.sortedMut()?
+	change(set)
+
+	if set.Len() == 0 {
+		_ = shard.remove(key)
+	}
+
+	return Ok(true)
+}
+
+// ReadSorted lends the sorted set under key to read, under its shard's
+// lock, and reports whether the key is there; read is not called for a
+// missing key. It fails with WrongKind when the key holds no sorted set.
+func (s ref Store) ReadSorted(key ref []byte, read func(set ref SortedSet)) Result<bool, Failure> {
+	guard := s.shardOf(key).Read()
+	found := guard.Get().live(key, s.clock) ?? return Ok(false)
+
+	read(found.value.sorted()?)
+	return Ok(true)
+}
+
+// A SortedSet is a set of members, each with a score, kept in order of
+// score and, for equal scores, of the members' bytes: a map from member
+// to score, and a tree of the scores and members that counts its items,
+// so that a member's rank and a range by rank cost time logarithmic in
+// the set's size.
+struct SortedSet {
+	scores map[string]f64
+	tree   tree
+}
+
+// NewSortedSet returns an empty SortedSet.
+func NewSortedSet() SortedSet {
+	return SortedSet{scores: map[string]f64{}, tree: newTree()}
+}
+
+// Len returns the number of members.
+func (s ref SortedSet) Len() int {
+	return len(s.scores)
+}
+
+// Score returns member's score, or None when it is not in the set.
+func (s ref SortedSet) Score(member ref []byte) f64? {
+	return Some(*s.scores.Get(member.Text())?)
+}
+
+// Rank returns the number of members before member, or None when it is
+// not in the set.
+func (s ref SortedSet) Rank(member ref []byte) int? {
+	score := s.Score(member)?
+	return Some(s.tree.rank(score, member))
+}
+
+// Add gives member the score, as when says: always, only when member is
+// not in the set, or only when it is. It fails with NotFloat for a score
+// that is not a number.
+func (s mut SortedSet) Add(member ref []byte, score f64, when Condition) Result<Change, Failure> {
+	if score != score {
+		return Err(NotFloat)
+	}
+
+	old := s.Score(member)
+
+	written := match when {
+		Always => true,
+		IfAbsent => old.IsNone(),
+		IfPresent => old.IsSome(),
+	}
+
+	if !written {
+		return Ok(Skipped)
+	}
+
+	return Ok(s.write(member, old, score))
+}
+
+// Increment adds by to member's score, a member not in the set taken to
+// have 0, and returns the new score. It fails with NotANumber when the
+// sum is not a number, an infinity added to its opposite.
+func (s mut SortedSet) Increment(member ref []byte, by f64) Result<f64, Failure> {
+	old := s.Score(member)
+	sum := (old ?? 0) + by
+
+	if sum != sum {
+		return Err(NotANumber)
+	}
+
+	_ = s.write(member, old, sum)
+	return Ok(sum)
+}
+
+// Remove takes member out of the set, and reports whether it was there.
+func (s mut SortedSet) Remove(member ref []byte) bool {
+	score := s.scores.Remove(member.Text()) ?? return false
+	s.tree.remove(score, member)
+
+	return true
+}
+
+// Range walks the members from rank start to rank stop, both included,
+// in order; a negative rank counts from the end, -1 the last member, as
+// Redis's ZRANGE counts. Ranks outside the set are held to it.
+//
+//	for member, score := range set.Range(0, -1) { ... }
+func (s ref SortedSet) Range(start int, stop int) RangeIter {
+	size := s.Len()
+	first := if start < 0 { max(size+start, 0) } else { start }
+	last := if stop < 0 { size + stop } else { min(stop, size-1) }
+	count := if first > last { 0 } else { last - first + 1 }
+
+	return s.tree.walk(first, count)
+}
+
+// write gives member the score, and says what changed.
+func (s mut SortedSet) write(member ref []byte, old f64?, score f64) Change {
+	match old {
+		Some(previous) => {
+			if previous == score {
+				return Unchanged
+			}
+
+			s.tree.remove(previous, member)
+			s.tree.insert(score, member.Clone())
+			if slot := s.scores.GetMut(member.Text()) {
+				*slot = score
+			}
+
+			return Updated
+		},
+		None => {
+			s.tree.insert(score, member.Clone())
+			s.scores.Insert(member.Text().Clone(), score)
+
+			return Added
+		},
+	}
+}

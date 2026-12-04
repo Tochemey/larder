@@ -1,0 +1,542 @@
+// Copyright (c) 2026 Arsene Gandote
+// Use of this source code is governed by the MIT License
+// that can be found in the LICENSE file.
+
+package store
+
+import "iter"
+
+// The tree's minimum degree: a node other than the root holds from
+// minDegree-1 to maxItems items, and an inner node one child more than
+// items. Thirty-one items of a score and a member's slice fill a few
+// cache lines, and keep a set of a million members four levels deep.
+const minDegree = 16
+const maxItems = 2*minDegree - 1
+
+// A RangeIter walks a sorted set's members in order from a rank, lending
+// each with its score.
+struct RangeIter impl iter.Iterator<(ref []byte, f64)> {
+	tree   ref tree
+	frames []frame
+	left   int
+}
+
+// Len returns how many members the walk has left to lend.
+func (it ref RangeIter) Len() int {
+	return it.left
+}
+
+// Next returns the next member and its score, or None past the last.
+func (it mut RangeIter) Next() (ref []byte, f64)? {
+	if it.left <= 0 {
+		return None
+	}
+
+	it.left--
+	last := it.frames[len(it.frames)-1]
+	found := ref it.tree.nodes[last.node].items[last.index]
+
+	if it.left > 0 {
+		it.tree.advance(mut it.frames)
+	}
+
+	return Some((ref found.member, found.score))
+}
+
+// A tree is a B-tree of a sorted set's items, ordered by score and then
+// by member, in which each node counts the items under it, so that an
+// item's rank and the item at a rank are found in time logarithmic in
+// the tree's size. Its nodes live in one slice and name their children
+// by place, freed places kept for the next node; every walk is a loop,
+// never recursion.
+struct tree {
+	nodes []node
+	free  []int
+	root  int
+}
+
+// newTree returns a tree with no items.
+func newTree() tree {
+	return tree{nodes: []node{emptyNode()}, free: []int{}, root: 0}
+}
+
+// len returns the number of items.
+func (t ref tree) len() int {
+	return t.nodes[t.root].size
+}
+
+// insert adds an item the tree does not hold. A full node is split on
+// the way down, so the leaf it ends at always has room.
+func (t mut tree) insert(score f64, member []byte) {
+	if len(t.nodes[t.root].items) == maxItems {
+		old := t.root
+		t.root = t.allocate(node{items: []item{}, children: []int{old}, size: t.nodes[old].size})
+		t.splitChild(t.root, 0)
+	}
+
+	at := t.root
+
+	for {
+		t.nodes[at].size++
+		i, _ := t.nodes[at].position(score, ref member)
+
+		if t.nodes[at].isLeaf() {
+			t.nodes[at].items.Insert(i, item{score: score, member: member})
+			return
+		}
+
+		if len(t.nodes[t.nodes[at].children[i]].items) == maxItems {
+			t.splitChild(at, i)
+
+			if t.nodes[at].items[i].before(score, ref member) {
+				i++
+			}
+		}
+
+		at = t.nodes[at].children[i]
+	}
+}
+
+// remove takes out an item the tree holds. On the way down each node
+// the walk enters is given an item more than the least, from a sibling
+// or by merging with one, so that the item comes out of a leaf with no
+// walk back up. An item found in an inner node is swapped for the one
+// next to it in a leaf, which is then the one taken out.
+func (t mut tree) remove(score f64, member ref []byte) {
+	target := item{score: score, member: member.Clone()}
+	at := t.root
+
+	for {
+		t.nodes[at].size--
+		i, found := t.nodes[at].position(target.score, ref target.member)
+
+		if t.nodes[at].isLeaf() {
+			if found {
+				_ = t.nodes[at].items.Remove(i)
+			}
+
+			return
+		}
+
+		if !found {
+			at = t.fill(at, i)
+			continue
+		}
+
+		left := t.nodes[at].children[i]
+		right := t.nodes[at].children[i+1]
+
+		match {
+			len(t.nodes[left].items) >= minDegree => {
+				target = t.lastOf(left)
+				t.nodes[at].items[i] = target.clone()
+				at = left
+			},
+			len(t.nodes[right].items) >= minDegree => {
+				target = t.firstOf(right)
+				t.nodes[at].items[i] = target.clone()
+				at = right
+			},
+			_ => at = t.merge(at, i),
+		}
+	}
+}
+
+// rank returns the number of items before an item the tree holds.
+func (t ref tree) rank(score f64, member ref []byte) int {
+	rank := 0
+	at := t.root
+
+	for {
+		n := ref t.nodes[at]
+		i, found := n.position(score, member)
+		rank += i
+
+		if n.isLeaf() {
+			return rank
+		}
+
+		for j := 0; j < i; j++ {
+			rank += t.nodes[n.children[j]].size
+		}
+
+		if found {
+			return rank + t.nodes[n.children[i]].size
+		}
+
+		at = n.children[i]
+	}
+}
+
+// walk returns a RangeIter over count items from the one at rank start,
+// fewer when the tree ends first.
+func (t ref tree) walk(start int, count int) RangeIter {
+	frames := []frame{}
+	left := if start < 0 || start >= t.len() { 0 } else { min(count, t.len()-start) }
+
+	if left > 0 {
+		t.seek(start, mut frames)
+	}
+
+	return RangeIter{tree: t, frames: frames, left: left}
+}
+
+// seek writes into frames the walk from the root to the item at rank,
+// which is under the tree's size.
+func (t ref tree) seek(rank int, frames mut []frame) {
+	at := t.root
+
+	for {
+		n := ref t.nodes[at]
+
+		if n.isLeaf() {
+			frames.Push(frame{node: at, index: rank})
+			return
+		}
+
+		for i := 0; i <= len(n.items); i++ {
+			below := t.nodes[n.children[i]].size
+
+			if rank < below {
+				frames.Push(frame{node: at, index: i})
+				at = n.children[i]
+				break
+			}
+
+			rank -= below
+
+			if rank == 0 && i < len(n.items) {
+				frames.Push(frame{node: at, index: i})
+				return
+			}
+
+			rank--
+		}
+	}
+}
+
+// advance moves the walk in frames to the next item, which there is:
+// down to the first item of the next child of an inner node, along a
+// leaf, or up to the first node whose child the walk was in has an item
+// after that child.
+func (t ref tree) advance(frames mut []frame) {
+	last := frames.Pop() ?? return
+	n := ref t.nodes[last.node]
+
+	if !n.isLeaf() {
+		frames.Push(frame{node: last.node, index: last.index + 1})
+		t.descendFirst(n.children[last.index+1], frames)
+		return
+	}
+
+	if last.index+1 < len(n.items) {
+		frames.Push(frame{node: last.node, index: last.index + 1})
+		return
+	}
+
+	for {
+		up := frames.Pop() ?? return
+
+		if up.index < len(t.nodes[up.node].items) {
+			frames.Push(up)
+			return
+		}
+	}
+}
+
+// descendFirst writes into frames the walk from at down to its first
+// item.
+func (t ref tree) descendFirst(at int, frames mut []frame) {
+	for !t.nodes[at].isLeaf() {
+		frames.Push(frame{node: at, index: 0})
+		at = t.nodes[at].children[0]
+	}
+
+	frames.Push(frame{node: at, index: 0})
+}
+
+// splitChild splits the full child i of parent in two around its middle
+// item, which goes up into parent between them.
+func (t mut tree) splitChild(parent int, i int) {
+	place := t.nodes[parent].children[i]
+	full := t.take(place)
+	right := emptyNode()
+
+	for len(full.items) > minDegree {
+		right.items.Push(full.items.Pop() ?? return)
+	}
+
+	right.items.Reverse()
+	middle := full.items.Pop() ?? return
+
+	if !full.isLeaf() {
+		for len(full.children) > minDegree {
+			right.children.Push(full.children.Pop() ?? return)
+		}
+
+		right.children.Reverse()
+	}
+
+	full.size = t.sizeOf(ref full)
+	right.size = t.sizeOf(ref right)
+	t.nodes[place] = full
+
+	sibling := t.allocate(right)
+	t.nodes[parent].items.Insert(i, middle)
+	t.nodes[parent].children.Insert(i+1, sibling)
+}
+
+// fill makes child i of parent hold more than the least number of
+// items, before the walk goes down to it, and returns the child the
+// walk goes on in: an item is moved in from a sibling that has one to
+// spare, through parent, or else the child is merged with a sibling.
+func (t mut tree) fill(parent int, i int) int {
+	children := len(t.nodes[parent].children)
+	child := t.nodes[parent].children[i]
+
+	if len(t.nodes[child].items) >= minDegree {
+		return child
+	}
+
+	if i > 0 && len(t.nodes[t.nodes[parent].children[i-1]].items) >= minDegree {
+		t.rotateRight(parent, i)
+		return child
+	}
+
+	if i+1 < children && len(t.nodes[t.nodes[parent].children[i+1]].items) >= minDegree {
+		t.rotateLeft(parent, i)
+		return child
+	}
+
+	if i+1 < children {
+		return t.merge(parent, i)
+	}
+
+	return t.merge(parent, i-1)
+}
+
+// rotateRight moves parent's item before child i down to its front, and
+// the last item of the child before it up in its place, with that
+// child's last child.
+func (t mut tree) rotateRight(parent int, i int) {
+	leftPlace := t.nodes[parent].children[i-1]
+	childPlace := t.nodes[parent].children[i]
+	left := t.take(leftPlace)
+	child := t.take(childPlace)
+
+	up := left.items.Pop() ?? return
+	down := replace(mut t.nodes[parent].items[i-1], up)
+	child.items.Insert(0, down)
+	moved := 1
+
+	if !left.isLeaf() {
+		grandchild := left.children.Pop() ?? return
+		child.children.Insert(0, grandchild)
+		moved += t.nodes[grandchild].size
+	}
+
+	left.size -= moved
+	child.size += moved
+	t.nodes[leftPlace] = left
+	t.nodes[childPlace] = child
+}
+
+// rotateLeft moves parent's item after child i down to its end, and the
+// first item of the child after it up in its place, with that child's
+// first child.
+func (t mut tree) rotateLeft(parent int, i int) {
+	childPlace := t.nodes[parent].children[i]
+	rightPlace := t.nodes[parent].children[i+1]
+	child := t.take(childPlace)
+	right := t.take(rightPlace)
+
+	up := right.items.Remove(0)
+	down := replace(mut t.nodes[parent].items[i], up)
+	child.items.Push(down)
+	moved := 1
+
+	if !right.isLeaf() {
+		grandchild := right.children.Remove(0)
+		child.children.Push(grandchild)
+		moved += t.nodes[grandchild].size
+	}
+
+	right.size -= moved
+	child.size += moved
+	t.nodes[childPlace] = child
+	t.nodes[rightPlace] = right
+}
+
+// merge joins child i of parent, parent's item i and child i+1 into
+// child i, and returns it; a root left with no item gives way to it.
+func (t mut tree) merge(parent int, i int) int {
+	leftPlace := t.nodes[parent].children[i]
+	rightPlace := t.nodes[parent].children[i+1]
+	left := t.take(leftPlace)
+	right := t.take(rightPlace)
+
+	left.items.Push(t.nodes[parent].items.Remove(i))
+	_ = t.nodes[parent].children.Remove(i + 1)
+
+	right.items.Reverse()
+
+	for {
+		left.items.Push(right.items.Pop() ?? break)
+	}
+
+	right.children.Reverse()
+
+	for {
+		left.children.Push(right.children.Pop() ?? break)
+	}
+
+	left.size += 1 + right.size
+	t.nodes[leftPlace] = left
+	t.release(rightPlace)
+
+	if parent == t.root && len(t.nodes[parent].items) == 0 {
+		t.release(parent)
+		t.root = leftPlace
+	}
+
+	return leftPlace
+}
+
+// lastOf returns a copy of the last item under at.
+func (t ref tree) lastOf(at int) item {
+	for !t.nodes[at].isLeaf() {
+		at = t.nodes[at].children[len(t.nodes[at].children)-1]
+	}
+
+	items := ref t.nodes[at].items
+	return items[len(items)-1].clone()
+}
+
+// firstOf returns a copy of the first item under at.
+func (t ref tree) firstOf(at int) item {
+	for !t.nodes[at].isLeaf() {
+		at = t.nodes[at].children[0]
+	}
+
+	return t.nodes[at].items[0].clone()
+}
+
+// sizeOf counts the items under n, its own among them.
+func (t ref tree) sizeOf(n ref node) int {
+	size := len(n.items)
+
+	for _, child := range n.children {
+		size += t.nodes[child].size
+	}
+
+	return size
+}
+
+// allocate puts n in a free place, or a new one, and returns the place.
+func (t mut tree) allocate(n node) int {
+	if place := t.free.Pop() {
+		t.nodes[place] = n
+		return place
+	}
+
+	t.nodes.Push(n)
+	return len(t.nodes) - 1
+}
+
+// take moves the node at place out, an empty one left in its stead,
+// for a change to two nodes at once.
+func (t mut tree) take(place int) node {
+	return replace(mut t.nodes[place], emptyNode())
+}
+
+// release frees the node at place.
+func (t mut tree) release(place int) {
+	t.nodes[place] = emptyNode()
+	t.free.Push(place)
+}
+
+// A node holds its items in order and, when it is not a leaf, the
+// children between and around them; size counts the items under it,
+// its own among them.
+struct node {
+	items    []item
+	children []int
+	size     int
+}
+
+// emptyNode returns a leaf with no items.
+func emptyNode() node {
+	return node{items: []item{}, children: []int{}, size: 0}
+}
+
+// isLeaf reports whether n has no children.
+func (n ref node) isLeaf() bool {
+	return len(n.children) == 0
+}
+
+// position returns the place of the first of n's items not before the
+// item of score and member, and whether it is that item.
+func (n ref node) position(score f64, member ref []byte) (int, bool) {
+	low := 0
+	high := len(n.items)
+
+	for low < high {
+		middle := (low + high) / 2
+
+		if n.items[middle].before(score, member) {
+			low = middle + 1
+		} else {
+			high = middle
+		}
+	}
+
+	found := low < len(n.items) && n.items[low].score == score && compareBytes(ref n.items[low].member, member) == 0
+	return (low, found)
+}
+
+// An item is a member with its score.
+struct item {
+	score  f64
+	member []byte
+}
+
+// before reports whether the item comes before the item of score and
+// member: a lower score first, and for equal scores the member whose
+// bytes come first.
+func (i ref item) before(score f64, member ref []byte) bool {
+	if i.score != score {
+		return i.score < score
+	}
+
+	return compareBytes(ref i.member, member) < 0
+}
+
+// clone returns a copy of the item.
+func (i ref item) clone() item {
+	return item{score: i.score, member: i.member.Clone()}
+}
+
+// A frame is a step of a walk: in each frame but the last, the child of
+// node the walk went down to; in the last, the item it stands at.
+struct frame impl Copy {
+	node  int
+	index int
+}
+
+// compareBytes orders a and b by their bytes, a shorter one first when
+// it starts the other: -1, 0 or 1.
+func compareBytes(a ref []byte, b ref []byte) int {
+	shorter := min(len(a), len(b))
+
+	for i := 0; i < shorter; i++ {
+		if a[i] != b[i] {
+			return if a[i] < b[i] { -1 } else { 1 }
+		}
+	}
+
+	return match {
+		len(a) < len(b) => -1,
+		len(a) > len(b) => 1,
+		_ => 0,
+	}
+}

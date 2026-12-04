@@ -1,0 +1,104 @@
+// Copyright (c) 2026 Arsene Gandote
+// Use of this source code is governed by the MIT License
+// that can be found in the LICENSE file.
+
+package store
+
+import (
+	"expect"
+	"time"
+)
+
+// Delete takes a key out and reports whether it was there; Exists
+// reports whether it is.
+func TestDeleteAndExists() {
+	keys := New(4)
+	_ = expect.IsOk(keys.Set("k".Bytes(), "v".Bytes(), SetOptions{}))
+
+	expect.True(keys.Exists("k".Bytes()))
+	expect.True(keys.Delete("k".Bytes()))
+	expect.False(keys.Exists("k".Bytes()))
+	expect.False(keys.Delete("k".Bytes()))
+}
+
+// KindOf names what a key holds, and Name gives it as Redis's TYPE does.
+func TestKindOf() {
+	keys := New(4)
+	_ = expect.IsOk(keys.Set("k".Bytes(), "v".Bytes(), SetOptions{}))
+
+	expect.True(expect.IsSome(keys.KindOf("k".Bytes())) == Text)
+	expect.EqualText(Text.Name(), "string")
+	expect.True(keys.KindOf("missing".Bytes()).IsNone())
+}
+
+// Expire gives a key a deadline, takes it out for a duration of zero or
+// less, and reports a missing key.
+func TestExpire() {
+	keys := New(4)
+	_ = expect.IsOk(keys.Set("k".Bytes(), "v".Bytes(), SetOptions{}))
+
+	expect.True(keys.Expire("k".Bytes(), time.Hour, ExpireOptions{}))
+	left := match keys.Remaining("k".Bytes()) {
+		Left(d) => d,
+		_ => time.Duration(0),
+	}
+
+	expect.True(left > 59*time.Minute && left <= time.Hour)
+
+	expect.True(keys.Expire("k".Bytes(), 0, ExpireOptions{}))
+	expect.False(keys.Exists("k".Bytes()))
+	expect.False(keys.Expire("k".Bytes(), time.Hour, ExpireOptions{}))
+}
+
+// Expire's options: NX only without an expiry, XX only with one, GT
+// only later than an expiry, which no expiry never is, and LT only
+// sooner, which no expiry always is; together, each must hold.
+func TestExpireConditions() {
+	keys := New(4)
+	_ = expect.IsOk(keys.Set("k".Bytes(), "v".Bytes(), SetOptions{}))
+
+	expect.False(keys.Expire("k".Bytes(), time.Hour, ExpireOptions{IfSet: true}))
+	expect.False(keys.Expire("k".Bytes(), time.Hour, ExpireOptions{IfLater: true}))
+	expect.True(keys.Expire("k".Bytes(), 2*time.Hour, ExpireOptions{IfSooner: true}))
+	expect.False(keys.Expire("k".Bytes(), time.Hour, ExpireOptions{IfNone: true}))
+
+	expect.False(keys.Expire("k".Bytes(), 3*time.Hour, ExpireOptions{IfSooner: true}))
+	expect.True(keys.Expire("k".Bytes(), 3*time.Hour, ExpireOptions{IfLater: true}))
+	expect.False(keys.Expire("k".Bytes(), time.Hour, ExpireOptions{IfLater: true}))
+	expect.True(keys.Expire("k".Bytes(), time.Hour, ExpireOptions{IfSet: true}))
+
+	left := match keys.Remaining("k".Bytes()) {
+		Left(d) => d,
+		_ => time.Duration(0),
+	}
+
+	expect.True(left > 59*time.Minute && left <= time.Hour)
+
+	expect.False(keys.Expire("missing".Bytes(), time.Hour, ExpireOptions{}))
+
+	_ = expect.IsOk(keys.Set("plain".Bytes(), "v".Bytes(), SetOptions{}))
+	expect.False(keys.Expire("plain".Bytes(), time.Hour, ExpireOptions{IfSet: true, IfSooner: true}))
+	expect.True(keys.Expire("plain".Bytes(), time.Hour, ExpireOptions{IfSooner: true}))
+	expect.True(keys.Expire("plain".Bytes(), time.Minute, ExpireOptions{IfSet: true, IfSooner: true}))
+}
+
+// Persist takes an expiry away, and reports a key that had none.
+func TestPersist() {
+	keys := New(4)
+	_ = expect.IsOk(keys.Set("k".Bytes(), "v".Bytes(), SetOptions{Expiry: After(time.Hour)}))
+
+	expect.True(keys.Persist("k".Bytes()))
+	expect.True(keys.Remaining("k".Bytes()) == Forever)
+	expect.False(keys.Persist("k".Bytes()))
+	expect.False(keys.Persist("missing".Bytes()))
+}
+
+// Remaining tells a missing key, one with no expiry, and the time one
+// has left.
+func TestRemaining() {
+	keys := New(4)
+	expect.True(keys.Remaining("k".Bytes()) == Missing)
+
+	_ = expect.IsOk(keys.Set("k".Bytes(), "v".Bytes(), SetOptions{}))
+	expect.True(keys.Remaining("k".Bytes()) == Forever)
+}

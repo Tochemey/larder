@@ -1,0 +1,177 @@
+// Copyright (c) 2026 Arsene Gandote
+// Use of this source code is governed by the MIT License
+// that can be found in the LICENSE file.
+
+package larder
+
+import "strconv"
+
+// The texts of a bool written as a bulk string, as Redis writes one.
+const trueText = "1"
+const falseText = "0"
+
+// What AppendAny puts before an error's message whose first word is not
+// an error's kind in capitals, as Redis's errors all begin.
+const genericErrorKind = "ERR "
+
+// A SimpleString is a string AppendAny writes as a simple string,
+// "+OK", where it writes a string as a bulk string.
+type SimpleString string
+
+// A SimpleInt is a number AppendAny writes as an integer reply, ":3",
+// where it writes a number as a bulk string of its digits.
+type SimpleInt i64
+
+// A SimpleError is a message AppendAny writes as an error reply as it
+// is, "-WRONGTYPE ...", with no kind put before it.
+type SimpleError string
+
+// A Marshaler writes itself as a reply: AppendAny writes a value of a
+// type that implements it by its MarshalRESP, which writes one whole
+// reply at the end of b.
+trait Marshaler {
+	func (v ref Self) MarshalRESP(b mut []byte)
+}
+
+// AppendAny writes v at the end of b as the reply its type calls for,
+// chosen when the program is compiled:
+//
+//   - a type that implements Marshaler, by its MarshalRESP;
+//   - a SimpleString, a SimpleInt or a SimpleError, as a simple
+//     string, an integer or an error;
+//   - a type that implements Error, as an error, with "ERR " before a
+//     message whose first word is not in capitals;
+//   - an option, None as the null bulk string and Some as its value;
+//   - a string or a []byte, as a bulk string; a bool, as "1" or "0";
+//     a number, as a bulk string of its digits, a float in the shortest
+//     text that reads back as it;
+//   - a slice or an array, as an array of its elements;
+//   - a map, as an array of its keys and values, its keys strings or
+//     integers in order, so that a reply does not change from run to
+//     run;
+//   - a struct, as an array of its fields' names and values.
+//
+// A type none of these takes is refused when the program is compiled,
+// naming it.
+//
+//	larder.AppendAny(mut out, ref []string{"a", "b"}) // *2 $1 a $1 b
+func AppendAny<T>(b mut []byte, v ref T) {
+	match T {
+		Marshaler => v.MarshalRESP(mut b),
+		SimpleString => AppendString(mut b, v.Bytes().Text()),
+		SimpleInt => AppendInt(mut b, i64(*v)),
+		SimpleError => AppendError(mut b, v.Bytes().Text()),
+		Error => AppendError(mut b, ref errorMessage(v.Error())),
+		E? => match v {
+			Some(x) => AppendAny(mut b, x),
+			None => AppendNull(mut b),
+		},
+		string => AppendBulkString(mut b, v),
+		[]byte => AppendBulk(mut b, v),
+		bool => AppendBulkString(mut b, if *v { trueText } else { falseText }),
+		i8 | i16 | i32 | i64 | int => AppendBulkInt(mut b, i64(*v)),
+		u8 | u16 | u32 | u64 | uint => AppendBulkUint(mut b, u64(*v)),
+		f32 => appendBulkNumber(mut b, f64(*v), true),
+		f64 => AppendBulkFloat(mut b, *v),
+		*E => AppendAny(mut b, ref **v),
+		[]E => {
+			AppendArray(mut b, len(v))
+
+			for _, e := range v {
+				AppendAny(mut b, e)
+			}
+		},
+		[N]E => {
+			AppendArray(mut b, N)
+
+			for i := 0; i < N; i++ {
+				AppendAny(mut b, ref v[i])
+			}
+		},
+		map[K]V => {
+			keys := make([]K, 0, len(v))
+
+			for k, _ := range v {
+				keys.Push(ownedKey(k))
+			}
+
+			sortKeys(mut keys)
+			AppendArray(mut b, 2*len(keys))
+
+			for _, k := range ref keys {
+				AppendAny(mut b, k)
+
+				if x := v.Get(k) {
+					AppendAny(mut b, x)
+				}
+			}
+		},
+		struct => {
+			count := 0
+
+			for f := range fields(T) {
+				match f.name {
+					"_" => {},
+					_ => count++,
+				}
+			}
+
+			AppendArray(mut b, 2*count)
+
+			for f := range fields(T) {
+				match f.name {
+					"_" => {},
+					_ => {
+						AppendBulkString(mut b, f.name)
+						AppendAny(mut b, ref v.[f])
+					},
+				}
+			}
+		},
+	}
+}
+
+// errorMessage returns an error's message as an error reply carries it:
+// as it is when its first word is an error's kind in capitals,
+// "WRONGTYPE ...", and with "ERR " before it otherwise.
+func errorMessage(message string) string {
+	word := message.Bytes()
+
+	if at := message.IndexByte(space) {
+		word = word[0:at]
+	}
+
+	if len(word) > 0 && isCapitals(word) {
+		return message
+	}
+
+	return genericErrorKind + message
+}
+
+// isCapitals reports whether word is all ASCII capital letters.
+func isCapitals(word ref []byte) bool {
+	for _, c := range word {
+		if c < 'A' || c > 'Z' {
+			return false
+		}
+	}
+
+	return true
+}
+
+// sortKeys sorts a map's keys in the order AppendAny writes them:
+// strings by their bytes, integers by their value.
+func sortKeys<K>(keys mut []K) {
+	match K {
+		string => keys.Sort(),
+		i8 | i16 | i32 | i64 | int | u8 | u16 | u32 | u64 | uint => keys.Sort(),
+	}
+}
+
+// ownedKey returns a copy of a map's key k, a string or an integer.
+func ownedKey<K>(k ref K) K {
+	return match K {
+		string => k.Clone(),
+		i8 | i16 | i32 | i64 | int | u8 | u16 | u32 | u64 | uint => *k,
+	}
+}

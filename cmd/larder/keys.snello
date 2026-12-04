@@ -1,0 +1,180 @@
+// Copyright (c) 2026 Arsene Gandote
+// Use of this source code is governed by the MIT License
+// that can be found in the LICENSE file.
+
+package main
+
+import (
+	"larder"
+	"store"
+)
+
+// The errors of EXPIRE's options, in Redis's words.
+const unsupportedOptionText = "ERR Unsupported option "
+const absentConflictText = "ERR NX and XX, GT or LT options at the same time are not compatible"
+const comparisonConflictText = "ERR GT and LT options at the same time are not compatible"
+
+// Where EXPIRE's options start: after its name, key and time.
+const firstExpireOption = 3
+
+// The most arguments FLUSHALL takes: its name and ASYNC or SYNC.
+const mostFlushArguments = 2
+
+// What TTL and PTTL answer for a missing key and for a key with no
+// expiry.
+const missingTTL = -2
+const foreverTTL = -1
+
+// What TYPE answers for a missing key.
+const noneKind = "none"
+
+// Half a second, which TTL rounds its seconds by.
+const halfSecond i64 = 500
+
+// delete takes its keys out, and answers how many were there.
+func delete(s ref server, conn mut larder.Conn<client>, cmd ref larder.Command) {
+	removed := 0
+
+	for i := 1; i < cmd.Len(); i++ {
+		if s.keys.Delete(argument(cmd, i)) {
+			removed++
+		}
+	}
+
+	conn.WriteInt(removed)
+}
+
+// exists answers how many of its keys are there, a key named twice
+// counted twice.
+func exists(s ref server, conn mut larder.Conn<client>, cmd ref larder.Command) {
+	found := 0
+
+	for i := 1; i < cmd.Len(); i++ {
+		if s.keys.Exists(argument(cmd, i)) {
+			found++
+		}
+	}
+
+	conn.WriteInt(found)
+}
+
+// expire makes a key expire after a number of seconds, as its options
+// NX, XX, GT and LT let it.
+func expire(s ref server, conn mut larder.Conn<client>, cmd ref larder.Command) {
+	expireAfter(s, mut conn, cmd, true, "expire")
+}
+
+// expireMillis makes a key expire after a number of milliseconds, as its
+// options let it.
+func expireMillis(s ref server, conn mut larder.Conn<client>, cmd ref larder.Command) {
+	expireAfter(s, mut conn, cmd, false, "pexpire")
+}
+
+// expireAfter serves EXPIRE and PEXPIRE as Redis does: the options are
+// read first, then the time, which must be an integer whose time from
+// now a 64-bit count of milliseconds since 1970 holds; a time of zero or
+// less takes the key out.
+func expireAfter(s ref server, conn mut larder.Conn<client>, cmd ref larder.Command, inSeconds bool, name ref string) {
+	options := match expireOptions(cmd) {
+		Ok(read) => read,
+		Err(text) => {
+			conn.WriteError(ref text)
+			return
+		},
+	}
+
+	given := store.ParseInteger(argument(cmd, 2)) ?? {
+		writeFailure(mut conn, store.NotInteger)
+		return
+	}
+
+	millis := given
+
+	if inSeconds {
+		millis = secondsToMillis(given) ?? {
+			writeExpireTime(mut conn, name)
+			return
+		}
+	}
+
+	if !fitsAfterNow(millis) {
+		writeExpireTime(mut conn, name)
+		return
+	}
+
+	writeBoolean(mut conn, s.keys.Expire(argument(cmd, 1), millisOf(millis), options))
+}
+
+// remaining answers the seconds a key has left, rounded.
+func remaining(s ref server, conn mut larder.Conn<client>, cmd ref larder.Command) {
+	match s.keys.Remaining(argument(cmd, 1)) {
+		Missing => conn.WriteInt(missingTTL),
+		Forever => conn.WriteInt(foreverTTL),
+		Left(d) => conn.WriteInt64((d.Milliseconds() + halfSecond) / millisPerSecond),
+	}
+}
+
+// remainingMillis answers the milliseconds a key has left.
+func remainingMillis(s ref server, conn mut larder.Conn<client>, cmd ref larder.Command) {
+	match s.keys.Remaining(argument(cmd, 1)) {
+		Missing => conn.WriteInt(missingTTL),
+		Forever => conn.WriteInt(foreverTTL),
+		Left(d) => conn.WriteInt64(d.Milliseconds()),
+	}
+}
+
+// persist takes a key's expiry away.
+func persist(s ref server, conn mut larder.Conn<client>, cmd ref larder.Command) {
+	writeBoolean(mut conn, s.keys.Persist(argument(cmd, 1)))
+}
+
+// kindOf answers what a key holds, "none" when it is missing.
+func kindOf(s ref server, conn mut larder.Conn<client>, cmd ref larder.Command) {
+	match s.keys.KindOf(argument(cmd, 1)) {
+		Some(kind) => conn.WriteString(ref kind.Name()),
+		None => conn.WriteString(noneKind),
+	}
+}
+
+// size answers the number of keys.
+func size(s ref server, conn mut larder.Conn<client>, cmd ref larder.Command) {
+	conn.WriteInt(s.keys.Size())
+}
+
+// flushAll takes every key out; ASYNC and SYNC are taken and change
+// nothing, since the keys are freed before the reply either way.
+func flushAll(s ref server, conn mut larder.Conn<client>, cmd ref larder.Command) {
+	optionGiven := cmd.Len() == mostFlushArguments
+	known := cmd.ArgIs(1, "async") || cmd.ArgIs(1, "sync")
+
+	if cmd.Len() > mostFlushArguments || (optionGiven && !known) {
+		conn.WriteError(syntaxText)
+		return
+	}
+
+	s.keys.Clear()
+	conn.WriteString(ok)
+}
+
+// expireOptions reads EXPIRE's options, NX, XX, GT and LT, each given
+// any number of times, or returns the error to answer: an option it does
+// not take, NX with any other, or GT with LT.
+func expireOptions(cmd ref larder.Command) Result<store.ExpireOptions, string> {
+	options := store.ExpireOptions{}
+
+	for i := firstExpireOption; i < cmd.Len(); i++ {
+		match {
+			cmd.ArgIs(i, "nx") => options.IfNone = true,
+			cmd.ArgIs(i, "xx") => options.IfSet = true,
+			cmd.ArgIs(i, "gt") => options.IfLater = true,
+			cmd.ArgIs(i, "lt") => options.IfSooner = true,
+			_ => return Err(unsupportedOptionText + argument(cmd, i).Text()),
+		}
+	}
+
+	return match {
+		options.IfNone && (options.IfSet || options.IfLater || options.IfSooner) => Err(absentConflictText.Clone()),
+		options.IfLater && options.IfSooner => Err(comparisonConflictText.Clone()),
+		_ => Ok(options),
+	}
+}

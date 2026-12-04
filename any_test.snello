@@ -1,0 +1,79 @@
+// Copyright (c) 2026 Arsene Gandote
+// Use of this source code is governed by the MIT License
+// that can be found in the LICENSE file.
+
+package larder
+
+import (
+	"expect"
+	"io"
+)
+
+// A point is a struct AppendAny writes by its fields, its blank field
+// left out.
+struct point {
+	X int
+	Y int
+	_ int
+}
+
+// A tag writes itself, as a type that implements Marshaler does.
+struct tag impl Marshaler {
+	name string
+}
+
+// A refusal is an error whose message begins with its kind.
+struct refusal impl Error {
+	message string
+}
+
+func (t ref tag) MarshalRESP(b mut []byte) {
+	AppendString(mut b, ref ("tag:" + t.name.Clone()))
+}
+
+func (r ref refusal) Error() string { return r.message.Clone() }
+
+// AppendAny writes each kind of value as its type calls for.
+func TestAppendAny() {
+	expect.EqualText(ref anyText(ref SimpleString("OK")), "+OK\r\n")
+	expect.EqualText(ref anyText(ref SimpleInt(3)), ":3\r\n")
+	expect.EqualText(ref anyText(ref SimpleError("WRONGTYPE no")), "-WRONGTYPE no\r\n")
+	expect.EqualText(ref anyText(ref io.NewError("read", "", "boom", io.Other)), "-ERR read: boom\r\n")
+	expect.EqualText(ref anyText(ref refusal{message: "NOPERM not yours"}), "-NOPERM not yours\r\n")
+	expect.EqualText(ref anyText(ref refusal{message: ""}), "-ERR \r\n")
+	expect.EqualText(ref anyText(ref tag{name: "a"}), "+tag:a\r\n")
+	var none int? = None
+	expect.EqualText(ref anyText(ref none), "$-1\r\n")
+	expect.EqualText(ref anyText(ref Some(5)), "$1\r\n5\r\n")
+	expect.EqualText(ref anyText(ref "text"), "$4\r\ntext\r\n")
+	expect.EqualText(ref anyText(ref "raw".Bytes().Clone()), "$3\r\nraw\r\n")
+	expect.EqualText(ref anyText(ref true), "$1\r\n1\r\n")
+	expect.EqualText(ref anyText(ref false), "$1\r\n0\r\n")
+	expect.EqualText(ref anyText(ref i8(-3)), "$2\r\n-3\r\n")
+	expect.EqualText(ref anyText(ref u64(9)), "$1\r\n9\r\n")
+	expect.EqualText(ref anyText(ref f32(0.1)), "$3\r\n0.1\r\n")
+	expect.EqualText(ref anyText(ref 2.5), "$3\r\n2.5\r\n")
+	expect.EqualText(ref anyText(ref []string{"a", "bc"}), "*2\r\n$1\r\na\r\n$2\r\nbc\r\n")
+	expect.EqualText(ref anyText(ref [2]int{1, 2}), "*2\r\n$1\r\n1\r\n$1\r\n2\r\n")
+	expect.EqualText(ref anyText(ref map[string]int{"b": 2, "a": 1}), "*4\r\n$1\r\na\r\n$1\r\n1\r\n$1\r\nb\r\n$1\r\n2\r\n")
+	expect.EqualText(ref anyText(ref map[int]bool{10: true, 2: false}), "*4\r\n$1\r\n2\r\n$1\r\n0\r\n$2\r\n10\r\n$1\r\n1\r\n")
+	expect.EqualText(ref anyText(ref point{X: 1, Y: -1, _: 0}), "*4\r\n$1\r\nX\r\n$1\r\n1\r\n$1\r\nY\r\n$2\r\n-1\r\n")
+	expect.EqualText(ref anyText(ref []int?{Some(1), None}), "*2\r\n$1\r\n1\r\n$-1\r\n")
+}
+
+// errorMessage keeps a message that begins with a kind in capitals, and
+// puts ERR before any other.
+func TestErrorMessage() {
+	expect.EqualText(ref errorMessage("ERR x"), "ERR x")
+	expect.EqualText(ref errorMessage("WRONGTYPE"), "WRONGTYPE")
+	expect.EqualText(ref errorMessage("Wrong type"), "ERR Wrong type")
+	expect.EqualText(ref errorMessage("NO2 x"), "ERR NO2 x")
+	expect.EqualText(ref errorMessage(""), "ERR ")
+}
+
+// anyText returns what AppendAny writes of v.
+func anyText<T>(v ref T) string {
+	b := []byte{}
+	AppendAny(mut b, v)
+	return b.Text().Clone()
+}

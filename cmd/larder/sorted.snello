@@ -1,0 +1,400 @@
+// Copyright (c) 2026 Arsene Gandote
+// Use of this source code is governed by the MIT License
+// that can be found in the LICENSE file.
+
+package main
+
+import (
+	"strconv"
+
+	"larder"
+	"store"
+)
+
+// The errors of ZADD's options that cannot go together, Redis's words.
+const conditionsText = "ERR XX and NX options at the same time are not compatible"
+const comparisonsText = "ERR GT, LT, and/or NX options at the same time are not compatible"
+const incrementPairText = "ERR INCR option supports a single increment-element pair"
+
+// Where ZADD's options start, after its name and key; where ZRANGE's
+// start, after its name, key, start and stop; the arguments of ZRANK
+// with WITHSCORE; and the arguments a score and its member take.
+const firstAddOption = 2
+const firstRangeOption = 4
+const rankWithScore = 4
+const pairSize = 2
+
+// The bytes Redis's reading of a number does not take and Snello's does,
+// and those of a hexadecimal number: its prefix, its exponent's mark,
+// which Snello's reading asks for, and the exponent added when it is not
+// written.
+const digitSeparator byte = '_'
+const hexPrefixes = "xX"
+const hexExponentMarks = "pP"
+const zeroHexExponent = "p0"
+const signs = "+-"
+const zeroDigit byte = '0'
+const hexPrefixLength = 2
+
+// The bytes of a decimal number's exponent, and its digits that are not
+// zero.
+const decimalExponentMarks = "eE"
+const nonZeroDigits = "123456789abcdefABCDEF"
+
+// The arguments of ZADD: its options, NX, XX, GT, LT, CH and INCR, and
+// where its scores and members start.
+struct addOptions {
+	absent    bool
+	present   bool
+	greater   bool
+	less      bool
+	changed   bool
+	increment bool
+	first     int
+}
+
+// allows reports whether ZADD's options let a member be given score, old
+// its score or None: a new member unless XX, and one in the set unless
+// NX, and then only to a greater score under GT and a less one under LT.
+func (o ref addOptions) allows(old f64?, score f64) bool {
+	return match old {
+		None => !o.present,
+		Some(previous) => match {
+			o.absent => false,
+			o.greater => score > previous,
+			o.less => score < previous,
+			_ => true,
+		},
+	}
+}
+
+// zadd adds members with their scores, as its options say: NX, XX, GT,
+// LT, CH and INCR. Every score is read before any member is added, so a
+// score that is no number changes nothing. Under INCR the score a member
+// would take, its own plus the increment, is the one GT and LT compare.
+func zadd(s ref server, conn mut larder.Conn<client>, cmd ref larder.Command) {
+	options := match readAddOptions(cmd) {
+		Ok(read) => read,
+		Err(text) => {
+			conn.WriteError(ref text)
+			return
+		},
+	}
+
+	scores := []f64{}
+
+	for i := options.first; i < cmd.Len(); i += pairSize {
+		score := parseScore(argument(cmd, i)) ?? {
+			writeFailure(mut conn, store.NotFloat)
+			return
+		}
+
+		scores.Push(score)
+	}
+
+	count := 0
+	var incremented f64? = None
+	var failure store.Failure? = None
+
+	changed := s.keys.ChangeSorted(argument(cmd, 1), !options.present, func(set mut store.SortedSet) {
+		for j := 0; j < len(scores); j++ {
+			member := argument(cmd, options.first+pairSize*j+1)
+			old := set.Score(member)
+
+			if old.IsSome() && options.absent {
+				continue
+			}
+
+			score := if options.increment { (old ?? 0) + scores[j] } else { scores[j] }
+
+			if score != score {
+				failure = Some(store.NotANumber)
+				return
+			}
+
+			if !options.allows(old, score) {
+				continue
+			}
+
+			match set.Add(member, score, store.Always) {
+				Ok(Added) => count++,
+				Ok(Updated) => {
+					if options.changed {
+						count++
+					}
+				},
+				_ => {},
+			}
+
+			if options.increment {
+				incremented = Some(score)
+			}
+		}
+	})
+
+	match changed {
+		Ok(_) => {},
+		Err(refused) => {
+			writeFailure(mut conn, refused)
+			return
+		},
+	}
+
+	if refused := failure {
+		writeFailure(mut conn, refused)
+		return
+	}
+
+	match options.increment {
+		true => writeScoreOption(mut conn, incremented),
+		false => conn.WriteInt(count),
+	}
+}
+
+// zrem takes members out, and answers how many were there.
+func zrem(s ref server, conn mut larder.Conn<client>, cmd ref larder.Command) {
+	removed := 0
+
+	changed := s.keys.ChangeSorted(argument(cmd, 1), false, func(set mut store.SortedSet) {
+		for i := 2; i < cmd.Len(); i++ {
+			if set.Remove(argument(cmd, i)) {
+				removed++
+			}
+		}
+	})
+
+	match changed {
+		Ok(_) => conn.WriteInt(removed),
+		Err(failure) => writeFailure(mut conn, failure),
+	}
+}
+
+// zincrby adds to a member's score, and answers the new score.
+func zincrby(s ref server, conn mut larder.Conn<client>, cmd ref larder.Command) {
+	by := parseScore(argument(cmd, 2)) ?? {
+		writeFailure(mut conn, store.NotFloat)
+		return
+	}
+
+	var sum Result<f64, store.Failure> = Err(store.NotANumber)
+
+	changed := s.keys.ChangeSorted(argument(cmd, 1), true, func(set mut store.SortedSet) {
+		sum = set.Increment(argument(cmd, 3), by)
+	})
+
+	match changed {
+		Ok(_) => match sum {
+			Ok(score) => conn.WriteBulkFloat(score),
+			Err(failure) => writeFailure(mut conn, failure),
+		},
+		Err(failure) => writeFailure(mut conn, failure),
+	}
+}
+
+// zscore answers a member's score, or the null reply.
+func zscore(s ref server, conn mut larder.Conn<client>, cmd ref larder.Command) {
+	var score f64? = None
+
+	match s.keys.ReadSorted(argument(cmd, 1), func(set ref store.SortedSet) { score = set.Score(argument(cmd, 2)) }) {
+		Ok(_) => writeScoreOption(mut conn, score),
+		Err(failure) => writeFailure(mut conn, failure),
+	}
+}
+
+// zrank answers how many members come before a member, or the null
+// reply; with WITHSCORE, the rank and the score, or the null array.
+func zrank(s ref server, conn mut larder.Conn<client>, cmd ref larder.Command) {
+	if cmd.Len() > rankWithScore {
+		writeArity(mut conn, "zrank")
+		return
+	}
+
+	withScore := cmd.Len() == rankWithScore
+
+	if withScore && !cmd.ArgIs(rankWithScore-1, "withscore") {
+		conn.WriteError(syntaxText)
+		return
+	}
+
+	var rank int? = None
+	score := 0.0
+
+	read := s.keys.ReadSorted(argument(cmd, 1), func(set ref store.SortedSet) {
+		rank = set.Rank(argument(cmd, 2))
+		score = set.Score(argument(cmd, 2)) ?? 0
+	})
+
+	if failure := read.Err() {
+		writeFailure(mut conn, failure)
+		return
+	}
+
+	match {
+		rank.IsNone() && withScore => conn.WriteNullArray(),
+		rank.IsNone() => conn.WriteNull(),
+		withScore => {
+			conn.WriteArray(pairSize)
+			conn.WriteInt(rank ?? 0)
+			conn.WriteBulkFloat(score)
+		},
+		_ => conn.WriteInt(rank ?? 0),
+	}
+}
+
+// zcard answers the number of members.
+func zcard(s ref server, conn mut larder.Conn<client>, cmd ref larder.Command) {
+	size := 0
+
+	match s.keys.ReadSorted(argument(cmd, 1), func(set ref store.SortedSet) { size = set.Len() }) {
+		Ok(_) => conn.WriteInt(size),
+		Err(failure) => writeFailure(mut conn, failure),
+	}
+}
+
+// zrange answers the members from one rank to another, both included,
+// with their scores after WITHSCORES, which may be given more than once.
+func zrange(s ref server, conn mut larder.Conn<client>, cmd ref larder.Command) {
+	for i := firstRangeOption; i < cmd.Len(); i++ {
+		if !cmd.ArgIs(i, "withscores") {
+			conn.WriteError(syntaxText)
+			return
+		}
+	}
+
+	withScores := cmd.Len() > firstRangeOption
+
+	start := store.ParseInteger(argument(cmd, 2)) ?? {
+		writeFailure(mut conn, store.NotInteger)
+		return
+	}
+
+	stop := store.ParseInteger(argument(cmd, 3)) ?? {
+		writeFailure(mut conn, store.NotInteger)
+		return
+	}
+
+	found := s.keys.ReadSorted(argument(cmd, 1), func(set ref store.SortedSet) {
+		walk := set.Range(int(start), int(stop))
+		conn.WriteArray(if withScores { pairSize * walk.Len() } else { walk.Len() })
+
+		for member, score := range walk {
+			conn.WriteBulk(member)
+
+			if withScores {
+				conn.WriteBulkFloat(score)
+			}
+		}
+	})
+
+	match found {
+		Ok(true) => {},
+		Ok(false) => conn.WriteArray(0),
+		Err(failure) => writeFailure(mut conn, failure),
+	}
+}
+
+// readAddOptions reads ZADD's options and checks that its scores and
+// members come in pairs, or returns the error to answer.
+func readAddOptions(cmd ref larder.Command) Result<addOptions, string> {
+	options := addOptions{absent: false, present: false, greater: false, less: false, changed: false, increment: false, first: firstAddOption}
+
+	for options.first < cmd.Len() {
+		at := options.first
+
+		match {
+			cmd.ArgIs(at, "nx") => options.absent = true,
+			cmd.ArgIs(at, "xx") => options.present = true,
+			cmd.ArgIs(at, "gt") => options.greater = true,
+			cmd.ArgIs(at, "lt") => options.less = true,
+			cmd.ArgIs(at, "ch") => options.changed = true,
+			cmd.ArgIs(at, "incr") => options.increment = true,
+			_ => break,
+		}
+
+		options.first++
+	}
+
+	given := cmd.Len() - options.first
+
+	return match {
+		given == 0 || given%pairSize != 0 => Err(syntaxText.Clone()),
+		options.absent && options.present => Err(conditionsText.Clone()),
+		(options.greater && options.less) || ((options.greater || options.less) && options.absent) => Err(comparisonsText.Clone()),
+		options.increment && given > pairSize => Err(incrementPairText.Clone()),
+		_ => Ok(options),
+	}
+}
+
+// parseScore reads a score as Redis reads one, as the C library's
+// strtod reads a number: decimal or hexadecimal, an infinity, but never
+// a NaN, nor a number too large for a double or so small it would be
+// read as zero.
+func parseScore(text ref []byte) f64? {
+	if text.Contains(ref digitSeparator) {
+		return None
+	}
+
+	unsigned := if len(text) > 0 && signs.Bytes().Contains(ref text[0]) { text[1:] } else { text[0:] }
+	hex := len(unsigned) > 1 && unsigned[0] == zeroDigit && hexPrefixes.Bytes().Contains(ref unsigned[1])
+	read := if hex && !holdsAnyOf(text, hexExponentMarks) { parseHexWithoutExponent(text) } else { strconv.ParseFloat(text.Text()) }
+
+	score := match read {
+		Ok(number) => number,
+		Err(_) => return None,
+	}
+
+	if score != score || (score == 0 && hasNonZeroDigit(unsigned, hex)) {
+		return None
+	}
+
+	return Some(score)
+}
+
+// parseHexWithoutExponent reads a hexadecimal number written with no
+// exponent, which strtod takes and Snello's reading does not, by giving
+// it the exponent 0.
+func parseHexWithoutExponent(text ref []byte) Result<f64, strconv.Error> {
+	written := text.Clone()
+	written.Extend(zeroHexExponent.Bytes())
+
+	return strconv.ParseFloat(written.Text())
+}
+
+// hasNonZeroDigit reports whether a number's digits, before its
+// exponent, hold one that is not zero: a number that has one and reads
+// as zero is too small for a double.
+func hasNonZeroDigit(unsigned ref []byte, hex bool) bool {
+	digits := if hex { unsigned[hexPrefixLength:] } else { unsigned[0:] }
+	marks := if hex { hexExponentMarks.Bytes() } else { decimalExponentMarks.Bytes() }
+
+	for _, c := range digits {
+		if marks.Contains(ref c) {
+			return false
+		}
+
+		if nonZeroDigits.Bytes().Contains(ref c) {
+			return true
+		}
+	}
+
+	return false
+}
+
+// holdsAnyOf reports whether text holds any of the bytes of chars.
+func holdsAnyOf(text ref []byte, chars ref string) bool {
+	for _, c := range text {
+		if chars.Bytes().Contains(ref c) {
+			return true
+		}
+	}
+
+	return false
+}
+
+// writeScoreOption answers a score, or the null reply for none.
+func writeScoreOption(conn mut larder.Conn<client>, score f64?) {
+	match score {
+		Some(found) => conn.WriteBulkFloat(found),
+		None => conn.WriteNull(),
+	}
+}

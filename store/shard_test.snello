@@ -1,0 +1,83 @@
+// Copyright (c) 2026 Arsene Gandote
+// Use of this source code is governed by the MIT License
+// that can be found in the LICENSE file.
+
+package store
+
+import (
+	"expect"
+	"strconv"
+	"time"
+)
+
+// How many keys the sweep tests give a shard: more than one round of
+// the sweep looks at.
+const manyKeys = 100
+
+// A key is among the expiring while it has a deadline, and leaves them
+// when it loses it or is taken out.
+func TestShardTrack() {
+	s := newShard()
+	s.put("k".Bytes(), entry{value: text("v".Bytes().Clone()), deadline: 50})
+	expect.True(s.expiring.Contains("k"))
+
+	s.track("k".Bytes(), noDeadline)
+	expect.False(s.expiring.Contains("k"))
+
+	s.put("k".Bytes(), entry{value: text("v".Bytes().Clone()), deadline: 50})
+	_ = expect.IsSome(s.remove("k".Bytes()))
+	expect.False(s.expiring.Contains("k"))
+	expect.False(s.keys.Contains("k"))
+}
+
+// A key past its deadline is not live, and a write's lookup takes it
+// out.
+func TestShardLive() {
+	c := clock{start: time.Now()}
+	s := newShard()
+	s.put("past".Bytes(), entry{value: text("v".Bytes().Clone()), deadline: 1})
+	s.put("kept".Bytes(), entry{value: text("v".Bytes().Clone()), deadline: noDeadline})
+
+	expect.True(s.live("past".Bytes(), c).IsNone())
+	expect.True(s.live("kept".Bytes(), c).IsSome())
+
+	expect.True(s.liveMut("past".Bytes(), c).IsNone())
+	expect.False(s.keys.Contains("past"))
+}
+
+// A sweep goes on looking while more than a quarter of what it looked
+// at was past, so it takes out every key of a shard whose keys are all
+// past, and stops after one round when few are.
+func TestShardSweep() {
+	s := newShard()
+	for i := 0; i < manyKeys; i++ {
+		s.put(strconv.Itoa(i).Bytes(), entry{value: text("v".Bytes().Clone()), deadline: 1})
+	}
+
+	expect.Equal(ref s.sweep(2), ref manyKeys)
+	expect.Equal(ref len(s.keys), ref 0)
+	expect.Equal(ref len(s.expiring), ref 0)
+
+	for i := 0; i < manyKeys; i++ {
+		s.put(strconv.Itoa(i).Bytes(), entry{value: text("v".Bytes().Clone()), deadline: 1000})
+	}
+
+	expect.Equal(ref s.sweep(2), ref 0)
+	expect.Equal(ref len(s.keys), ref manyKeys)
+}
+
+// The sweep's walk goes on from where it stopped, and goes round to the
+// first key past the last.
+func TestShardCollectPast() {
+	s := newShard()
+	for i := 0; i < sweepSample+5; i++ {
+		s.put(strconv.Itoa(i).Bytes(), entry{value: text("v".Bytes().Clone()), deadline: 1000})
+	}
+
+	expect.Equal(ref s.collectPast(2), ref sweepSample)
+	expect.Equal(ref s.cursor, ref sweepSample)
+
+	expect.Equal(ref s.collectPast(2), ref sweepSample)
+	expect.True(s.cursor < sweepSample)
+	expect.Empty(ref s.past)
+}

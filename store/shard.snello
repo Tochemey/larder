@@ -1,0 +1,211 @@
+// Copyright (c) 2026 Arsene Gandote
+// Use of this source code is governed by the MIT License
+// that can be found in the LICENSE file.
+
+package store
+
+// How many keys with an expiry a sweep looks at in a shard at a time,
+// the share of them past their expiry above which it looks at more at
+// once, as a fraction, and the most rounds it takes in a shard, so that
+// it never holds a shard's lock long.
+const sweepSample = 20
+const sweepAgainAbove = 4
+const sweepRounds = 16
+
+// How much larger than a new value a value's buffer may be and still
+// be written over in place, so that a key that once held a large value
+// does not keep its memory.
+const reuseSlack = 64
+
+// A shard holds some of the keys: every key with its entry, and those
+// with an expiry once more, for the sweep to walk.
+struct shard {
+	keys     map[string]entry
+	expiring map[string]()
+	cursor   int
+	past     []string
+}
+
+// newShard returns a shard with no keys.
+func newShard() shard {
+	return shard{keys: map[string]entry{}, expiring: map[string](){}, cursor: 0, past: []string{}}
+}
+
+// live lends the entry of key, or None when the key is missing or past
+// its deadline on the clock.
+func (s ref shard) live(key ref []byte, timeline clock) ref entry? {
+	found := s.keys.Get(key.Text())?
+
+	if found.isPast(timeline) {
+		return None
+	}
+
+	return Some(found)
+}
+
+// liveMut lends the entry of key for changing, after taking the key
+// out when it is past its deadline, or returns None when it is missing.
+func (s mut shard) liveMut(key ref []byte, timeline clock) mut entry? {
+	s.dropIfPast(key, timeline)
+	return s.keys.GetMut(key.Text())
+}
+
+// put sets key's entry, the key's place among the expiring kept in step
+// with its deadline.
+func (s mut shard) put(key ref []byte, stored entry) {
+	s.track(key, stored.deadline)
+	s.keys.Insert(key.Text().Clone(), stored)
+}
+
+// remove takes key out, and returns its entry, or None when it was
+// missing.
+func (s mut shard) remove(key ref []byte) entry? {
+	_ = s.expiring.Remove(key.Text())
+	return s.keys.Remove(key.Text())
+}
+
+// track keeps key among the expiring when deadline is one, and takes it
+// out when it is noDeadline.
+func (s mut shard) track(key ref []byte, deadline i64) {
+	if deadline == noDeadline {
+		_ = s.expiring.Remove(key.Text())
+		return
+	}
+
+	if !s.expiring.Contains(key.Text()) {
+		s.expiring.Insert(key.Text().Clone(), ())
+	}
+}
+
+// dropIfPast takes key out when it is past its deadline on the clock.
+func (s mut shard) dropIfPast(key ref []byte, timeline clock) {
+	found := s.keys.Get(key.Text()) ?? return
+
+	if found.isPast(timeline) {
+		_ = s.remove(key)
+	}
+}
+
+// sweep takes out keys past their deadline at now, walking the expiring
+// keys from where the last sweep stopped, sweepSample at a time, and
+// again while more than a quarter of those it looked at were past, up
+// to sweepRounds. It returns how many it took out.
+func (s mut shard) sweep(now i64) int {
+	removed := 0
+
+	for round := 0; round < sweepRounds; round++ {
+		looked := s.collectPast(now)
+		taken := len(s.past)
+
+		for {
+			key := s.past.Pop() ?? break
+			_ = s.remove(key.Bytes())
+		}
+
+		removed += taken
+
+		if looked == 0 || taken*sweepAgainAbove <= looked {
+			break
+		}
+	}
+
+	return removed
+}
+
+// collectPast looks at up to sweepSample expiring keys from the cursor,
+// going round to the first when it reaches the last, collects into past
+// those past their deadline at now, and returns how many it looked at.
+func (s mut shard) collectPast(now i64) int {
+	looked := 0
+
+	for looked < sweepSample && looked < len(s.expiring) {
+		place, key, _ := s.expiring.Entry(s.cursor) ?? {
+			s.cursor = 0
+			continue
+		}
+
+		s.cursor = place + 1
+		looked++
+
+		// a key among the expiring that has no entry is taken out too
+		deadline := match s.keys.Get(key) {
+			Some(found) => found.deadline,
+			None => now,
+		}
+
+		if deadline != noDeadline && deadline <= now {
+			s.past.Push(key.Clone())
+		}
+	}
+
+	return looked
+}
+
+// An entry is a key's value and its deadline, noDeadline for none.
+struct entry {
+	value    value
+	deadline i64
+}
+
+// isPast reports whether the entry has a deadline the clock has reached.
+// The clock is read only for an entry with a deadline.
+func (e ref entry) isPast(timeline clock) bool {
+	return e.deadline != noDeadline && e.deadline <= timeline.now()
+}
+
+// overwrite makes the entry's value a string of the bytes given, written
+// over the string it held when its buffer is not much larger.
+func (e mut entry) overwrite(bytes ref []byte) {
+	match e.value.textMut() {
+		Ok(buf) => {
+			if cap(buf) >= len(bytes) && cap(buf) <= 2*len(bytes)+reuseSlack {
+				buf.Clear()
+				buf.Extend(bytes)
+				return
+			}
+		},
+		Err(_) => {},
+	}
+
+	e.value = text(bytes.Clone())
+}
+
+// A value is what a key holds.
+enum value {
+	text([]byte)
+	sorted(SortedSet)
+}
+
+// text lends the string a value holds, or fails with WrongKind.
+func (v ref value) text() Result<ref []byte, Failure> {
+	return match v {
+		text(bytes) => Ok(bytes),
+		_ => Err(WrongKind),
+	}
+}
+
+// textMut lends the string a value holds for changing, or fails with
+// WrongKind.
+func (v mut value) textMut() Result<mut []byte, Failure> {
+	return match v {
+		text(bytes) => Ok(bytes),
+		_ => Err(WrongKind),
+	}
+}
+
+// sorted lends the sorted set a value holds, or fails with WrongKind.
+func (v ref value) sorted() Result<ref SortedSet, Failure> {
+	return match v {
+		sorted(set) => Ok(set),
+		_ => Err(WrongKind),
+	}
+}
+
+// sortedMut lends the sorted set a value holds for changing, or fails
+// with WrongKind.
+func (v mut value) sortedMut() Result<mut SortedSet, Failure> {
+	return match v {
+		sorted(set) => Ok(set),
+		_ => Err(WrongKind),
+	}
+}

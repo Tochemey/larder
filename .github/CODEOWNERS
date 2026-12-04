@@ -1,0 +1,7 @@
+# Copyright (c) 2026 Arsene Gandote
+# Use of this source code is governed by the MIT License
+# that can be found in the LICENSE file.
+
+# Who is asked to review a pull request, by the files it changes: the
+# maintainer, for every file.
+* @Tochemey

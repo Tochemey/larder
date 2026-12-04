@@ -1,0 +1,202 @@
+// Copyright (c) 2026 Arsene Gandote
+// Use of this source code is governed by the MIT License
+// that can be found in the LICENSE file.
+
+package larder
+
+import (
+	"math"
+	"strconv"
+)
+
+// The words of the numbers that have no digits, as Redis writes them.
+const notANumberText = "nan"
+const infinityText = "inf"
+const negativeInfinityText = "-inf"
+const zeroText = "0"
+const negativeZeroText = "-0"
+
+// The largest magnitude a whole number is written as an integer at,
+// 2^62, half the largest 64-bit integer as a double: past it Redis
+// writes digits and an exponent.
+const largestIntegral f64 = 4611686018427387904
+
+// The most bytes a double's text takes: a sign, seventeen digits, a
+// point, and an exponent of a sign and three digits, with room left.
+const maxDoubleText = 32
+
+// The bytes of a double's text besides its signs, which parse.snello
+// names: the point, the exponent's mark, and the least and the greatest
+// digit.
+const decimalPoint byte = '.'
+const exponentMark byte = 'e'
+const zeroDigit byte = '0'
+const nineDigit byte = '9'
+
+// The exponents past which the digits are written with an exponent:
+// a whole number with more than this many zeros after its digits, and
+// a fraction whose digits start this many places or more after the
+// point when its exponent is this large too.
+const trailingZerosPlain = 7
+const leadingPlacesPlain = -7
+const fractionExponentPlain = 4
+
+// The digits of a double and where its point goes: the number is the
+// digits times ten to the power exponent.
+struct decimalDigits {
+	digits   [maxDoubleText]byte
+	count    int
+	exponent int
+}
+
+// appendDouble writes f at the end of b as Redis writes a double: nan,
+// inf, -inf, 0 and -0 by name, a whole number up to 2^62 as an integer,
+// and any other number in the fewest digits that read back as it, laid
+// out with an exponent only when it is very large or very small.
+func appendDouble(b mut []byte, f f64) {
+	appendNumber(mut b, f, false)
+}
+
+// appendNumber writes f as appendDouble does; when single is set, f is
+// an f32's value, and its digits are the fewest that read back as the
+// f32.
+func appendNumber(b mut []byte, f f64, single bool) {
+	match {
+		f != f => b.Extend(notANumberText.Bytes()),
+		f == math.Inf(1) => b.Extend(infinityText.Bytes()),
+		f == math.Inf(-1) => b.Extend(negativeInfinityText.Bytes()),
+		f == 0 => b.Extend(if 1/f < 0 { negativeZeroText.Bytes() } else { zeroText.Bytes() }),
+		f >= -largestIntegral && f <= largestIntegral && f64(i64(f)) == f => {
+			_ = strconv.AppendInt(mut b, int(f), decimal)
+		},
+		_ => appendDigits(mut b, f, single),
+	}
+}
+
+// appendDigits writes f, which is finite and not zero, in its fewest
+// digits, an f32's when single is set, laid out as Redis lays them out.
+func appendDigits(b mut []byte, f f64, single bool) {
+	start := len(b)
+
+	if single {
+		strconv.AppendFloat32(mut b, f32(f), -1)
+	} else {
+		strconv.AppendFloat(mut b, f, -1)
+	}
+
+	shortest := digitsOf(ref b[start:])
+	b.Truncate(start)
+
+	if f < 0 {
+		b.Push(minusSign)
+	}
+
+	count := shortest.count
+	exponent := shortest.exponent
+	digits := ref shortest.digits[0:count]
+	magnitude := max(exponent+count-1, 1-exponent-count)
+
+	if exponent >= 0 && magnitude < count+trailingZerosPlain {
+		b.Extend(digits)
+		appendZeros(mut b, exponent)
+		return
+	}
+
+	if exponent < 0 && (exponent > leadingPlacesPlain || magnitude < fractionExponentPlain) {
+		whole := count + exponent
+
+		if whole <= 0 {
+			b.Push(zeroDigit)
+			b.Push(decimalPoint)
+			appendZeros(mut b, -whole)
+			b.Extend(digits)
+			return
+		}
+
+		b.Extend(digits[0:whole])
+		b.Push(decimalPoint)
+		b.Extend(digits[whole:])
+		return
+	}
+
+	b.Push(digits[0])
+
+	if count > 1 {
+		b.Push(decimalPoint)
+		b.Extend(digits[1:])
+	}
+
+	b.Push(exponentMark)
+	b.Push(if exponent+count-1 < 0 { minusSign } else { plusSign })
+	strconv.AppendInt(mut b, magnitude, decimal)
+}
+
+// digitsOf reads the significant digits of a number strconv wrote, its
+// sign and point and exponent set aside: "1.5e+06" is 15 times ten to
+// the 5th, "0.0012" is 12 times ten to the -4th.
+func digitsOf(text ref []byte) decimalDigits {
+	result := decimalDigits{digits: [maxDoubleText]byte{}, count: 0, exponent: 0}
+	afterPoint := 0
+	inFraction := false
+	i := 0
+
+	for i < len(text) && text[i] != exponentMark {
+		c := text[i]
+		i++
+
+		match {
+			c == decimalPoint => inFraction = true,
+			c == minusSign => {},
+			c == zeroDigit && result.count == 0 => {
+				if inFraction {
+					afterPoint++
+				}
+			},
+			_ => {
+				result.digits[result.count] = c
+				result.count++
+
+				if inFraction {
+					afterPoint++
+				}
+			},
+		}
+	}
+
+	written := 0
+
+	if i < len(text) {
+		written = readExponent(ref text[i+1:])
+	}
+
+	trailing := 0
+
+	for result.count > 1 && result.digits[result.count-1] == zeroDigit {
+		result.count--
+		trailing++
+	}
+
+	result.exponent = written - afterPoint + trailing
+	return result
+}
+
+// readExponent reads an exponent's sign and digits, "+06" or "-7".
+func readExponent(text ref []byte) int {
+	negative := len(text) > 0 && text[0] == minusSign
+	value := 0
+
+	for _, c := range text {
+		if c >= zeroDigit && c <= nineDigit {
+			value = value*decimal + int(c-zeroDigit)
+		}
+	}
+
+	return if negative { -value } else { value }
+}
+
+// appendZeros writes count zeros at the end of b.
+func appendZeros(b mut []byte, count int) {
+	for i := 0; i < count; i++ {
+		b.Push(zeroDigit)
+	}
+}

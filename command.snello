@@ -1,0 +1,240 @@
+// Copyright (c) 2026 Arsene Gandote
+// Use of this source code is governed by the MIT License
+// that can be found in the LICENSE file.
+
+package larder
+
+import "iter"
+
+// The distance from an upper-case ASCII letter to its lower case.
+const caseDistance byte = 'a' - 'A'
+
+// A Command is one command a client sent: its name and arguments, lent
+// from the bytes they were read from. It is a view, lent by whoever read
+// the bytes, a connection, a Reader or Parse, and lives as long as their
+// loan: a handler reads it for its call and cannot keep it.
+//
+//	if cmd.Len() != 2 { ... }
+//	key := cmd.Arg(1) ?? return
+struct Command {
+	input  ref []byte
+	layout ref layout
+	index  int
+}
+
+// Commands is a batch of commands read from one run of bytes, in the
+// order they were sent: a view, as a Command is.
+struct Commands {
+	input  ref []byte
+	layout ref layout
+}
+
+// A Kind is the form a command was sent in, which ReadNextCommand
+// tells.
+enum Kind impl Copy, Eq {
+	// Redis is RESP's array of bulk strings.
+	Redis
+
+	// Tile38 is Tile38's native frame, its length and its text.
+	Tile38
+
+	// Telnet is a line of words, as a person types one.
+	Telnet
+}
+
+// A CommandIter walks a batch's commands, or those after one command.
+struct CommandIter impl iter.Iterator<Command> {
+	input  ref []byte
+	layout ref layout
+	next   int
+}
+
+// An ArgIter walks a command's arguments, its name first.
+struct ArgIter impl iter.Iterator<ref []byte> {
+	input  ref []byte
+	layout ref layout
+	index  int
+	next   int
+}
+
+// A layout is what parsing adds to the bytes it read: each command's
+// entry, each argument's span, and the bytes of the inline commands,
+// their arguments unquoted and their raw form written as RESP. Whoever
+// reads owns it and keeps it from batch to batch, so that its memory is
+// reused and serving a command allocates nothing.
+struct layout {
+	entries []entry
+	spans   []span
+	scratch []byte
+}
+
+// An entry is one command of a batch: where its raw bytes lie, in the
+// input or, for an inline command, in the scratch bytes, and which
+// spans are its arguments.
+struct entry impl Copy {
+	rawStart int
+	rawEnd   int
+	inline   bool
+	first    int
+	count    int
+}
+
+// A span is where an argument lies, in the input or the scratch bytes,
+// as its command's entry says.
+struct span impl Copy {
+	start int
+	end   int
+}
+
+// Raw returns the command's bytes as RESP: as they were read for a
+// command sent as RESP or as a Tile38 frame, and written again as an
+// array of bulk strings for one sent inline.
+func (c ref Command) Raw() ref []byte {
+	e := c.layout.entries[c.index]
+	if e.inline {
+		return ref c.layout.scratch[e.rawStart:e.rawEnd]
+	}
+
+	return ref c.input[e.rawStart:e.rawEnd]
+}
+
+// Len returns the number of the command's arguments, its name the
+// first of them.
+func (c ref Command) Len() int {
+	return c.layout.entries[c.index].count
+}
+
+// Arg returns the command's argument i, 0 being its name, lent from
+// the bytes it was read from, or None when the command has no argument
+// i. Nothing is copied.
+//
+//	key := cmd.Arg(1) ?? return conn.WriteError("ERR wrong number of arguments")
+func (c ref Command) Arg(i int) (ref []byte)? {
+	e := c.layout.entries[c.index]
+	if i < 0 || i >= e.count {
+		return None
+	}
+
+	s := c.layout.spans[e.first+i]
+	if e.inline {
+		return Some(ref c.layout.scratch[s.start:s.end])
+	}
+
+	return Some(ref c.input[s.start:s.end])
+}
+
+// Name returns the command's name, its first argument, as it was sent,
+// or an empty slice for a command of no argument, which only
+// ReadNextCommand gives.
+func (c ref Command) Name() ref []byte {
+	return c.Arg(0) ?? ref c.input[0:0]
+}
+
+// Is reports whether the command's name is name, letters compared
+// without case, as Redis compares a command's name: cmd.Is("set") is
+// true of SET, set and Set. name is written in lower case.
+func (c ref Command) Is(name ref string) bool {
+	return c.ArgIs(0, name)
+}
+
+// ArgIs reports whether the argument at index is word, letters compared
+// without case, as Redis compares an option: cmd.ArgIs(3, "nx") is true
+// of NX and nx. word is written in lower case; an index past the last
+// argument is no word.
+func (c ref Command) ArgIs(index int, word ref string) bool {
+	sent := c.Arg(index) ?? return false
+	want := word.Bytes()
+
+	if len(sent) != len(want) {
+		return false
+	}
+
+	for i, b := range sent {
+		if lowerASCII(b) != want[i] {
+			return false
+		}
+	}
+
+	return true
+}
+
+// Args walks the command's arguments, its name first, each lent as Arg
+// lends it.
+func (c ref Command) Args() ArgIter {
+	return ArgIter{input: c.input, layout: c.layout, index: c.index, next: 0}
+}
+
+// Pipeline walks the commands the client sent after this one in the
+// same batch, which the server runs after it unless the handler calls
+// its connection's SkipPipeline: together they are how a handler takes
+// a run of pipelined commands and answers them at once.
+func (c ref Command) Pipeline() CommandIter {
+	return CommandIter{input: c.input, layout: c.layout, next: c.index + 1}
+}
+
+// Len returns the number of commands in the batch.
+func (b ref Commands) Len() int { return len(b.layout.entries) }
+
+// Command returns the batch's command i, or None past the last.
+func (b ref Commands) Command(i int) Command? {
+	if i < 0 || i >= len(b.layout.entries) {
+		return None
+	}
+
+	return Some(Command{input: b.input, layout: b.layout, index: i})
+}
+
+// Iter walks the batch's commands in the order they were sent.
+func (b ref Commands) Iter() CommandIter {
+	return CommandIter{input: b.input, layout: b.layout, next: 0}
+}
+
+// Next gives the next command, or None after the last.
+func (it mut CommandIter) Next() Command? {
+	if it.next >= len(it.layout.entries) {
+		return None
+	}
+
+	it.next++
+	return Some(Command{input: it.input, layout: it.layout, index: it.next - 1})
+}
+
+// Next gives the next argument, or None after the last. It reads the
+// argument as Command.Arg does, since a borrow it returned through a
+// Command of its own making would be that Command's.
+func (it mut ArgIter) Next() (ref []byte)? {
+	e := it.layout.entries[it.index]
+	if it.next >= e.count {
+		return None
+	}
+
+	s := it.layout.spans[e.first+it.next]
+	it.next++
+	if e.inline {
+		return Some(ref it.layout.scratch[s.start:s.end])
+	}
+
+	return Some(ref it.input[s.start:s.end])
+}
+
+// clear empties the layout, keeping its memory for the next batch.
+func (l mut layout) clear() {
+	l.entries.Clear()
+	l.spans.Clear()
+	l.scratch.Clear()
+}
+
+// lowerASCII returns the lower case of an ASCII upper-case letter, and
+// any other byte as it is.
+func lowerASCII(b byte) byte {
+	if b >= 'A' && b <= 'Z' {
+		return b + caseDistance
+	}
+
+	return b
+}
+
+// newLayout returns an empty layout.
+func newLayout() layout {
+	return layout{entries: []entry{}, spans: []span{}, scratch: []byte{}}
+}

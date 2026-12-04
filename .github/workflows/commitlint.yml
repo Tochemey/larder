@@ -1,0 +1,37 @@
+# Copyright (c) 2026 Arsene Gandote
+# Use of this source code is governed by the MIT License
+# that can be found in the LICENSE file.
+
+# Every commit message is a Conventional Commit: type(scope)!: subject,
+# the type one of feat, fix, docs, test, ci, chore, refactor, perf or
+# revert, the subject in lower case and without a period, a body after
+# a blank line. The rules of commitlint's config-conventional apply, as
+# commitlint.config.mjs says, which lets Dependabot's commits and their
+# long links through; a pull request's commits are checked as it is
+# opened, pushed to and marked ready, and main's as it is pushed to.
+name: commitlint
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    # ready_for_review is not a default activity type: list it (plus the
+    # defaults) so marking a draft PR ready also starts a run.
+    types: [opened, synchronize, reopened, ready_for_review]
+    branches:
+      - main
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  commitlint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # every commit of the pull request, not the merge alone
+      - uses: wagoid/commitlint-github-action@b948419dd99f3fd78a6548d48f94e3df7f6bf3ed # v6.2.1

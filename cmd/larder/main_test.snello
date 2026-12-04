@@ -1,0 +1,24 @@
+// Copyright (c) 2026 Arsene Gandote
+// Use of this source code is governed by the MIT License
+// that can be found in the LICENSE file.
+
+package main
+
+import (
+	"cli"
+	"expect"
+)
+
+// The command line's defaults listen on the loopback address at Redis's
+// port, and a Unix socket's path takes the place of both.
+func TestListenAddress() {
+	defaults := expect.IsOk(cli.Parse<Options>(ref []string{"larder".Clone()}))
+	network, address := listenAddress(ref defaults)
+	expect.EqualText(ref network, "tcp")
+	expect.EqualText(ref address, "127.0.0.1:6379")
+
+	unix := expect.IsOk(cli.Parse<Options>(ref []string{"larder".Clone(), "--unix".Clone(), "/tmp/larder.sock".Clone()}))
+	network, address = listenAddress(ref unix)
+	expect.EqualText(ref network, "unix")
+	expect.EqualText(ref address, "/tmp/larder.sock")
+}

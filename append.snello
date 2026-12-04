@@ -1,0 +1,198 @@
+// Copyright (c) 2026 Arsene Gandote
+// Use of this source code is governed by the MIT License
+// that can be found in the LICENSE file.
+
+package larder
+
+import "strconv"
+
+// The bytes that begin each type of reply, named as Redis's
+// specification of the protocol names them, and the end of a line.
+const simpleStringMark byte = '+'
+const errorMark byte = '-'
+const integerMark byte = ':'
+const bulkStringMark byte = '$'
+const arrayMark byte = '*'
+const carriageReturn byte = '\r'
+const lineFeed byte = '\n'
+const space byte = ' '
+const lineEnd = "\r\n"
+const nullBulk = "$-1\r\n"
+const nullArray = "*-1\r\n"
+const okReply = "+OK\r\n"
+const decimal = 10
+
+// AppendUint writes the integer reply n at the end of b, ":n\r\n".
+func AppendUint(b mut []byte, n u64) {
+	b.Push(integerMark)
+	strconv.AppendUint(mut b, uint(n), decimal)
+
+	b.Extend(lineEnd.Bytes())
+}
+
+// AppendInt writes the integer reply n at the end of b, ":n\r\n".
+func AppendInt(b mut []byte, n i64) {
+	b.Push(integerMark)
+	strconv.AppendInt(mut b, int(n), decimal)
+
+	b.Extend(lineEnd.Bytes())
+}
+
+// AppendArray writes the head of an array of n elements at the end of
+// b, "*n\r\n"; the caller writes the n elements after it.
+func AppendArray(b mut []byte, n int) {
+	appendHead(mut b, arrayMark, n)
+}
+
+// AppendBulk writes the bulk string bulk at the end of b: its length,
+// then its bytes, which may be any.
+func AppendBulk(b mut []byte, bulk ref []byte) {
+	appendHead(mut b, bulkStringMark, len(bulk))
+
+	b.Extend(bulk)
+	b.Extend(lineEnd.Bytes())
+}
+
+// AppendBulkString writes s as a bulk string at the end of b.
+func AppendBulkString(b mut []byte, s ref string) {
+	AppendBulk(mut b, s.Bytes())
+}
+
+// AppendString writes the simple string s at the end of b, "+s\r\n". A
+// simple string holds no line break, so each carriage return and line
+// feed in s is written as a space.
+func AppendString(b mut []byte, s ref string) {
+	b.Push(simpleStringMark)
+	appendLine(mut b, s.Bytes())
+}
+
+// AppendError writes the error reply message at the end of b,
+// "-message\r\n", each line break in message written as a space. The
+// message is written as it is given: by Redis's convention its first
+// word is the error's kind in capitals, "ERR unknown command".
+func AppendError(b mut []byte, message ref string) {
+	b.Push(errorMark)
+	appendLine(mut b, message.Bytes())
+}
+
+// AppendOK writes the simple string OK at the end of b, "+OK\r\n".
+func AppendOK(b mut []byte) {
+	b.Extend(okReply.Bytes())
+}
+
+// AppendNull writes the null bulk string at the end of b, "$-1\r\n",
+// which a client reads as no value.
+func AppendNull(b mut []byte) {
+	b.Extend(nullBulk.Bytes())
+}
+
+// AppendNullArray writes the null array at the end of b, "*-1\r\n",
+// which a client reads as no array, as Redis answers ZRANK WITHSCORE of
+// a missing member.
+func AppendNullArray(b mut []byte) {
+	b.Extend(nullArray.Bytes())
+}
+
+// AppendTile38 writes data as a frame of Tile38's native protocol at
+// the end of b: its length, a space, the bytes and a line end.
+func AppendTile38(b mut []byte, data ref []byte) {
+	b.Push(bulkStringMark)
+	strconv.AppendInt(mut b, len(data), decimal)
+	b.Push(space)
+
+	b.Extend(data)
+	b.Extend(lineEnd.Bytes())
+}
+
+// AppendBulkFloat writes f as a bulk string at the end of b, as Redis
+// writes a double: nan, inf, -inf and -0 by name, a whole number up to
+// 2^62 as an integer, 1700000000, and any other in the fewest digits
+// that read back as it, 0.1 and 1e+21, with nothing allocated.
+func AppendBulkFloat(b mut []byte, f f64) {
+	appendBulkNumber(mut b, f, false)
+}
+
+// appendBulkNumber writes f as a bulk string, as AppendBulkFloat does;
+// when single is set, f is an f32's value, written in the fewest digits
+// that read back as the f32.
+func appendBulkNumber(b mut []byte, f f64, single bool) {
+	start := len(b)
+	appendNumber(mut b, f, single)
+
+	length := len(b) - start
+	text := [maxDoubleText]byte{}
+
+	for i := 0; i < length; i++ {
+		text[i] = b[start+i]
+	}
+
+	b.Truncate(start)
+	appendHead(mut b, bulkStringMark, length)
+	b.Extend(text[0:length])
+	b.Extend(lineEnd.Bytes())
+}
+
+// AppendBulkInt writes n as a bulk string of its digits at the end of
+// b, with nothing allocated.
+func AppendBulkInt(b mut []byte, n i64) {
+	length := digitCount(absolute(n))
+
+	if n < 0 {
+		length++
+	}
+
+	appendHead(mut b, bulkStringMark, length)
+
+	strconv.AppendInt(mut b, int(n), decimal)
+	b.Extend(lineEnd.Bytes())
+}
+
+// AppendBulkUint writes n as a bulk string of its digits at the end of
+// b, with nothing allocated.
+func AppendBulkUint(b mut []byte, n u64) {
+	appendHead(mut b, bulkStringMark, digitCount(n))
+
+	strconv.AppendUint(mut b, uint(n), decimal)
+	b.Extend(lineEnd.Bytes())
+}
+
+// appendHead writes a reply's mark and the count after it, and the
+// line's end.
+func appendHead(b mut []byte, mark byte, n int) {
+	b.Push(mark)
+	strconv.AppendInt(mut b, n, decimal)
+
+	b.Extend(lineEnd.Bytes())
+}
+
+// appendLine writes text and a line end, each line break in text
+// written as a space.
+func appendLine(b mut []byte, text ref []byte) {
+	for _, c := range text {
+		b.Push(if c == carriageReturn || c == lineFeed { space } else { c })
+	}
+
+	b.Extend(lineEnd.Bytes())
+}
+
+// digitCount returns the number of decimal digits of n, 1 for 0.
+func digitCount(n u64) int {
+	count := 1
+
+	for n >= u64(decimal) {
+		n /= u64(decimal)
+		count++
+	}
+
+	return count
+}
+
+// absolute returns how far n is from 0, as a u64, which holds it for
+// the least i64 too.
+func absolute(n i64) u64 {
+	if n < 0 {
+		return u64(-(n + 1)) + 1
+	}
+
+	return u64(n)
+}

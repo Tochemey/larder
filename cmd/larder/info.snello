@@ -1,0 +1,118 @@
+// Copyright (c) 2026 Arsene Gandote
+// Use of this source code is governed by the MIT License
+// that can be found in the LICENSE file.
+
+package main
+
+import (
+	"strconv"
+	"time"
+
+	"larder"
+)
+
+// Larder's version, and the version of Redis's protocol and commands it
+// answers as, which client libraries read to choose what they send.
+const version = "0.1.0"
+const redisVersion = "7.2.0"
+
+// The line ending of INFO's text.
+const lineEnd = "\r\n"
+
+// The pattern CONFIG GET takes for every setting.
+const everySetting = "*"
+
+// A parameter is a setting CONFIG GET answers, with its value.
+struct parameter {
+	name  string
+	value string
+}
+
+// info answers the server's facts, as Redis's INFO lays them out.
+func info(s ref server, conn mut larder.Conn<client>, cmd ref larder.Command) {
+	text := []byte{}
+	text.Extend("# Server".Bytes())
+	text.Extend(lineEnd.Bytes())
+	writeField(mut text, "redis_version", redisVersion)
+	writeField(mut text, "larder_version", version)
+	writeField(mut text, "redis_mode", "standalone")
+	writeField(mut text, "uptime_in_seconds", ref strconv.Itoa(int(time.Since(s.started).Seconds())))
+	text.Extend(lineEnd.Bytes())
+
+	text.Extend("# Keyspace".Bytes())
+	text.Extend(lineEnd.Bytes())
+	keyCount := s.keys.Size()
+
+	if keyCount > 0 {
+		writeField(mut text, "db0", ref ("keys=" + strconv.Itoa(keyCount)))
+	}
+
+	conn.WriteBulk(ref text)
+}
+
+// config serves CONFIG GET, which client libraries and redis-benchmark
+// send to learn how the server keeps its data.
+func config(s ref server, conn mut larder.Conn<client>, cmd ref larder.Command) {
+	if !cmd.ArgIs(1, "get") {
+		writeUnknownSubcommand(mut conn, cmd, "CONFIG")
+		return
+	}
+
+	if cmd.Len() < 3 {
+		writeArity(mut conn, "config|get")
+		return
+	}
+
+	parameters := configParameters()
+	matched := []int{}
+
+	for i := 0; i < len(parameters); i++ {
+		for j := 2; j < cmd.Len(); j++ {
+			if cmd.ArgIs(j, everySetting) || cmd.ArgIs(j, ref parameters[i].name) {
+				matched.Push(i)
+				break
+			}
+		}
+	}
+
+	conn.WriteArray(2 * len(matched))
+
+	for _, i := range matched {
+		conn.WriteBulkString(ref parameters[i].name)
+		conn.WriteBulkString(ref parameters[i].value)
+	}
+}
+
+// configParameters returns the settings CONFIG GET answers: there is one
+// database, nothing is saved to disk, and memory is not bounded.
+func configParameters() []parameter {
+	return []parameter{
+		parameter{name: "save".Clone(), value: "".Clone()},
+		parameter{name: "appendonly".Clone(), value: "no".Clone()},
+		parameter{name: "databases".Clone(), value: "1".Clone()},
+		parameter{name: "maxmemory".Clone(), value: "0".Clone()},
+	}
+}
+
+// commandCommand serves COMMAND COUNT, and COMMAND and COMMAND DOCS with
+// no entries, which redis-cli sends as it starts.
+func commandCommand(s ref server, conn mut larder.Conn<client>, cmd ref larder.Command) {
+	if cmd.Len() == 1 {
+		conn.WriteArray(0)
+		return
+	}
+
+	match {
+		cmd.ArgIs(1, "count") => conn.WriteInt(len(s.commands)),
+		cmd.ArgIs(1, "docs") => conn.WriteArray(0),
+		_ => writeUnknownSubcommand(mut conn, cmd, "COMMAND"),
+	}
+}
+
+// writeField writes the line "name:value" of INFO's text.
+func writeField(text mut []byte, name ref string, value ref string) {
+	text.Extend(name.Bytes())
+	text.Extend(":".Bytes())
+	text.Extend(value.Bytes())
+	text.Extend(lineEnd.Bytes())
+}

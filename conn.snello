@@ -1,0 +1,144 @@
+// Copyright (c) 2026 Arsene Gandote
+// Use of this source code is governed by the MIT License
+// that can be found in the LICENSE file.
+
+package larder
+
+import (
+	"io"
+	"net"
+)
+
+// A Conn is a client's connection as its handler sees it: the replies
+// written to it, which the server flushes once the batch of commands
+// they answer is run, and the context the handler keeps for it, a C of
+// the handler's choosing.
+//
+//	conn.WriteString("PONG")
+//	conn.SetContext(session{name: "ana"})
+struct Conn<C> impl ReplyWriter {
+	socket     net.Conn
+	context    C?
+	closing    bool
+	detaching  bool
+	skipping   bool
+	readBuffer int
+}
+
+// A DetachedConn is a connection its handler took over with Detach: it
+// owns the socket, what was read and not yet run, and the context, and
+// reads and answers commands as its handler chooses, flushing when it
+// chooses.
+struct DetachedConn<C> impl ReplyWriter {
+	socket  net.Conn
+	input   commandBuffer
+	context C?
+}
+
+// RemoteAddr returns the client's address, "127.0.0.1:50338".
+func (c ref Conn<C>) RemoteAddr() ref string {
+	return c.socket.RemoteAddr()
+}
+
+// Close ends the connection once the handler returns: the replies
+// written are flushed, the rest of the batch is not run, and the
+// handler's Closed is told the client's end, None.
+func (c mut Conn<C>) Close() {
+	c.closing = true
+}
+
+// Context returns the context the handler set, or None.
+func (c ref Conn<C>) Context() ref C? {
+	if v := c.context {
+		return Some(v)
+	}
+
+	return None
+}
+
+// SetContext sets the context the handler keeps for the connection.
+func (c mut Conn<C>) SetContext(v C) {
+	c.context = Some(v)
+}
+
+// SetReadBuffer makes the connection's read buffer bytes large at
+// least, from its next read, for a client that sends large commands.
+func (c mut Conn<C>) SetReadBuffer(bytes int) {
+	c.readBuffer = bytes
+}
+
+// Detach takes the connection out of the server's hands once the
+// handler returns: the replies written are not flushed, the handler's
+// Closed is told the connection was detached, and its Detached is given
+// the DetachedConn, with the commands of the batch not yet run.
+func (c mut Conn<C>) Detach() {
+	c.detaching = true
+}
+
+// SkipPipeline tells the server not to run the commands after this one
+// in the batch, which the handler took with the command's Pipeline.
+func (c mut Conn<C>) SkipPipeline() {
+	c.skipping = true
+}
+
+// NetConn lends the connection's socket, for an option the server does
+// not set.
+func (c mut Conn<C>) NetConn() mut net.Conn {
+	return mut c.socket
+}
+
+// WriteBulkFrom writes a bulk string of n bytes read from r, flushing
+// the replies before it and copying the bytes to the client as they are
+// read, as Writer's WriteBulkFrom does.
+func (c mut Conn<C>) WriteBulkFrom<R: io.Reader>(n i64, r mut R) Result<(), io.Error> {
+	return writeBulkFrom(mut c.socket, mut c.out, n, mut r)
+}
+
+// RemoteAddr returns the client's address.
+func (d ref DetachedConn<C>) RemoteAddr() ref string {
+	return d.socket.RemoteAddr()
+}
+
+// Context returns the context the handler set, or None.
+func (d ref DetachedConn<C>) Context() ref C? {
+	if v := d.context {
+		return Some(v)
+	}
+
+	return None
+}
+
+// SetContext sets the context the handler keeps for the connection.
+func (d mut DetachedConn<C>) SetContext(v C) {
+	d.context = Some(v)
+}
+
+// NetConn lends the connection's socket.
+func (d mut DetachedConn<C>) NetConn() mut net.Conn {
+	return mut d.socket
+}
+
+// ReadCommand returns the next command: those of the batch the server
+// had not run first, then those the client sends. It fails as a
+// Reader's ReadCommand does; a protocol error is returned and not
+// written to the client. The command is lent from the connection, so
+// what a reply needs of it is copied before the reply is written.
+func (d mut DetachedConn<C>) ReadCommand() Result<Command, Failure> {
+	return d.input.readCommand(mut d.socket)
+}
+
+// Flush writes the replies written since the last flush.
+func (d mut DetachedConn<C>) Flush() Result<(), io.Error> {
+	return flushReplies(mut d.socket, mut d.out)
+}
+
+// WriteBulkFrom writes a bulk string of n bytes read from r, as Writer's
+// WriteBulkFrom does.
+func (d mut DetachedConn<C>) WriteBulkFrom<R: io.Reader>(n i64, r mut R) Result<(), io.Error> {
+	return writeBulkFrom(mut d.socket, mut d.out, n, mut r)
+}
+
+// Close flushes the replies written and closes the connection.
+func (d DetachedConn<C>) Close() Result<(), io.Error> {
+	return flushReplies(mut d.socket, mut d.out)
+}

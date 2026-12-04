@@ -1,0 +1,31 @@
+// Copyright (c) 2026 Arsene Gandote
+// Use of this source code is governed by the MIT License
+// that can be found in the LICENSE file.
+
+package larder
+
+import (
+	"expect"
+	"io"
+)
+
+// A Failure says its kind, writes a protocol error as Redis does, and
+// keeps the stream's error that caused it.
+func TestFailure() {
+	protocol := protocolError("invalid bulk length")
+	expect.True(protocol.IsProtocol())
+	expect.EqualText(ref protocol.Error(), "Protocol error: invalid bulk length")
+
+	incomplete := incompleteError()
+	expect.True(incomplete.Kind() == Incomplete)
+	expect.False(incomplete.IsProtocol())
+	expect.True(incomplete.Cause().IsNone())
+
+	stream := streamError(io.NewError("read", "", "reset", io.Reset))
+	expect.True(stream.Kind() == Stream)
+	expect.True(expect.IsSome(stream.Cause()).Kind() == io.Reset)
+
+	copied := stream.Clone()
+	expect.EqualText(ref copied.Error(), ref stream.Error())
+	expect.True(expect.IsSome(copied.Cause()).Kind() == io.Reset)
+}

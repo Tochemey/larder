@@ -1,0 +1,122 @@
+// Copyright (c) 2026 Arsene Gandote
+// Use of this source code is governed by the MIT License
+// that can be found in the LICENSE file.
+
+package larder
+
+import (
+	"expect"
+	"io"
+	"strings"
+)
+
+// The most bytes a test's sink takes in one write, to make Flush write
+// a reply in several pieces.
+const pieceSize = 3
+
+// A sink is an io.Writer a test reads back: it keeps what it is given,
+// a few bytes a write when pieces is set, none when stuck is, and fails
+// every write when broken is.
+struct sink impl io.Writer {
+	got    []byte
+	pieces bool
+	stuck  bool
+	broken bool
+}
+
+func (s mut sink) Write(buf ref []byte) Result<int, io.Error> {
+	if s.broken {
+		return Err(io.NewError("write", "", "broken pipe", io.Reset))
+	}
+
+	if s.stuck {
+		return Ok(0)
+	}
+
+	n := if s.pieces { min(len(buf), pieceSize) } else { len(buf) }
+	s.got.Extend(buf[0:n])
+
+	return Ok(n)
+}
+
+// Replies are kept until Flush, which writes them all, however few
+// bytes each write takes, and empties the buffer.
+func TestWriterFlush() {
+	w := NewWriter(sink{got: []byte{}, pieces: true, stuck: false, broken: false})
+	w.WriteString("OK")
+	w.WriteInt(-1)
+	w.WriteInt64(2)
+	w.WriteUint64(3)
+	w.WriteArray(2)
+	w.WriteBulk("a".Bytes())
+	w.WriteBulkString("b")
+	w.WriteNull()
+	w.WriteNullArray()
+	w.WriteBulkFloat(1.5)
+	w.WriteError("ERR no")
+	w.WriteRaw("+raw\r\n".Bytes())
+	w.WriteAny(ref []int{7})
+
+	expect.Empty(ref w.Inner().got)
+	_ = expect.IsOk(w.Flush())
+
+	expect.EqualText(w.Inner().got.Text(), "+OK\r\n:-1\r\n:2\r\n:3\r\n*2\r\n$1\r\na\r\n$1\r\nb\r\n$-1\r\n*-1\r\n$3\r\n1.5\r\n-ERR no\r\n+raw\r\n*1\r\n$1\r\n7\r\n")
+	expect.Empty(w.Buffer())
+}
+
+// Buffer lends what is not flushed, and SetBuffer replaces it.
+func TestWriterBuffer() {
+	w := NewWriter(sink{got: []byte{}, pieces: false, stuck: false, broken: false})
+	w.WriteString("first")
+	expect.EqualText(w.Buffer().Text(), "+first\r\n")
+
+	w.SetBuffer("+second\r\n".Bytes())
+	_ = expect.IsOk(w.Flush())
+
+	expect.EqualText(w.Inner().got.Text(), "+second\r\n")
+}
+
+// A write that takes nothing is a short write, and one that fails is
+// its error; the buffer is emptied either way.
+func TestWriterFailures() {
+	stuck := NewWriter(sink{got: []byte{}, pieces: false, stuck: true, broken: false})
+	stuck.WriteString("OK")
+	expect.Equal(ref expect.IsErr(stuck.Flush()).Error(), ref io.ShortWrite().Error())
+	expect.Empty(stuck.Buffer())
+
+	broken := NewWriter(sink{got: []byte{}, pieces: false, stuck: false, broken: true})
+	broken.WriteString("OK")
+	expect.True(expect.IsErr(broken.Flush()).Kind() == io.Reset)
+	expect.Empty(broken.Buffer())
+}
+
+// WriteBulkFrom flushes what came before, copies exactly n bytes from
+// the reader, and fails when the reader ends first or n is negative.
+func TestWriteBulkFrom() {
+	w := NewWriter(sink{got: []byte{}, pieces: false, stuck: false, broken: false})
+	w.WriteString("before")
+	r := strings.NewReader("helloworld")
+	_ = expect.IsOk(w.WriteBulkFrom(5, mut r))
+	_ = expect.IsOk(w.Flush())
+
+	expect.EqualText(w.Inner().got.Text(), "+before\r\n$5\r\nhello\r\n")
+
+	short := strings.NewReader("abc")
+	expect.True(expect.IsErr(w.WriteBulkFrom(5, mut short)).Kind() == io.UnexpectedEOF)
+
+	expect.True(expect.IsErr(w.WriteBulkFrom(-1, mut short)).Kind() == io.Other)
+}
+
+// A buffer a large reply grew past the size kept is let go after the
+// flush, and a small one is kept for the next replies.
+func TestWriterLetsLargeBufferGo() {
+	w := NewWriter(sink{got: []byte{}, pieces: false, stuck: false, broken: false})
+	large := strings.Repeat("x", maxBufferKept) ?? ""
+	w.WriteBulkString(ref large)
+	_ = expect.IsOk(w.Flush())
+	expect.True(cap(w.Buffer()) <= maxBufferKept)
+
+	w.WriteString("small")
+	_ = expect.IsOk(w.Flush())
+	expect.True(cap(w.Buffer()) > 0)
+}

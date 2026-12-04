@@ -1,0 +1,162 @@
+// Copyright (c) 2026 Arsene Gandote
+// Use of this source code is governed by the MIT License
+// that can be found in the LICENSE file.
+
+package store
+
+import (
+	"expect"
+	"math/rand"
+	"strconv"
+)
+
+// How many changes the model test makes, how many members and scores it
+// draws from, few scores so that many members share one, and how often
+// it checks the whole tree.
+const modelChanges = 20000
+const modelMembers = 3000
+const modelScores = 50
+const checkEvery = 1000
+
+// The seed of the model test's numbers, so that a failure is the same
+// on every run.
+const seedHigh u64 = 42
+const seedLow u64 = 7
+
+// A tree that is inserted into and removed from at random holds the
+// items a plain sorted list holds, in the same order and with the same
+// ranks, and keeps every rule of a B-tree on the way.
+func TestTreeAgainstModel() {
+	r := rand.New(seedHigh, seedLow)
+	t := newTree()
+	model := []item{}
+	scores := map[string]f64{}
+
+	for change := 1; change <= modelChanges; change++ {
+		member := strconv.Itoa(r.IntN(modelMembers) ?? 0)
+
+		match scores.Remove(ref member) {
+			Some(score) => {
+				t.remove(score, member.Bytes())
+				_ = model.Remove(modelPlace(ref model, score, member.Bytes()))
+			},
+			None => {
+				score := f64(r.IntN(modelScores) ?? 0)
+				t.insert(score, member.Bytes().Clone())
+				model.Insert(modelPlace(ref model, score, member.Bytes()), item{score: score, member: member.Bytes().Clone()})
+				scores.Insert(member, score)
+			},
+		}
+
+		if change%checkEvery == 0 {
+			checkTree(ref t, ref model)
+		}
+	}
+
+	for len(model) > 0 {
+		gone := model.Pop() ?? break
+		t.remove(gone.score, ref gone.member)
+	}
+
+	checkTree(ref t, ref model)
+}
+
+// A walk lends the items from a rank, as many as asked or as there are.
+func TestTreeWalk() {
+	t := newTree()
+
+	for i := 0; i < 100; i++ {
+		t.insert(f64(i), strconv.Itoa(i).Bytes().Clone())
+	}
+
+	got := []f64{}
+	for _, score := range t.walk(95, 10) {
+		got.Push(score)
+	}
+
+	expect.EqualSlice(ref got, ref []f64{95, 96, 97, 98, 99})
+	expect.Equal(ref countOf(t.walk(100, 5)), ref 0)
+	expect.Equal(ref countOf(t.walk(-1, 5)), ref 0)
+	expect.Equal(ref countOf(t.walk(0, 0)), ref 0)
+}
+
+// Bytes compare as their bytes do, a shorter one first when it starts
+// the other.
+func TestCompareBytes() {
+	expect.Equal(ref compareBytes("a".Bytes(), "b".Bytes()), ref -1)
+	expect.Equal(ref compareBytes("b".Bytes(), "a".Bytes()), ref 1)
+	expect.Equal(ref compareBytes("ab".Bytes(), "ab".Bytes()), ref 0)
+	expect.Equal(ref compareBytes("a".Bytes(), "ab".Bytes()), ref -1)
+	expect.Equal(ref compareBytes("ab".Bytes(), "a".Bytes()), ref 1)
+}
+
+// checkTree holds the tree to the model and to a B-tree's rules: the
+// items in order, every node's count right, every node but the root
+// between the least and the most items, and every leaf as deep.
+func checkTree(t ref tree, model ref []item) {
+	expect.Equal(ref t.len(), ref len(model))
+
+	i := 0
+	for member, score := range t.walk(0, t.len()) {
+		expect.True(model[i].score == score)
+		expect.EqualSlice(member, ref model[i].member)
+		expect.Equal(ref t.rank(score, member), ref i)
+		i++
+	}
+
+	expect.Equal(ref i, ref len(model))
+
+	leafDepth := -1
+	pending := []frame{frame{node: t.root, index: 0}}
+
+	for len(pending) > 0 {
+		at := pending.Pop() ?? break
+		n := ref t.nodes[at.node]
+
+		expect.Equal(ref n.size, ref t.sizeOf(n))
+		expect.True(len(n.items) <= maxItems)
+		expect.True(at.node == t.root || len(n.items) >= minDegree-1)
+
+		for j := 1; j < len(n.items); j++ {
+			expect.True(n.items[j-1].before(n.items[j].score, ref n.items[j].member))
+		}
+
+		if n.isLeaf() {
+			if leafDepth < 0 {
+				leafDepth = at.index
+			}
+
+			expect.Equal(ref at.index, ref leafDepth)
+			continue
+		}
+
+		expect.Equal(ref len(n.children), ref len(n.items)+1)
+
+		for _, child := range n.children {
+			pending.Push(frame{node: child, index: at.index + 1})
+		}
+	}
+}
+
+// modelPlace returns the place of the item of score and member in the
+// sorted model, or where it would go.
+func modelPlace(model ref []item, score f64, member ref []byte) int {
+	place := 0
+
+	for place < len(model) && model[place].before(score, member) {
+		place++
+	}
+
+	return place
+}
+
+// countOf counts what a walk lends.
+func countOf(walk RangeIter) int {
+	count := 0
+
+	for _ := range walk {
+		count++
+	}
+
+	return count
+}

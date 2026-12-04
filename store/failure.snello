@@ -1,0 +1,43 @@
+// Copyright (c) 2026 Arsene Gandote
+// Use of this source code is governed by the MIT License
+// that can be found in the LICENSE file.
+
+package store
+
+// A Failure is why the store refused a call; its Error is the error
+// reply Redis gives for it, word for word.
+enum Failure impl Error, Copy, Eq {
+	// WrongKind is a call on a key that holds another kind of value.
+	WrongKind
+
+	// NotInteger is a number asked of a value that is not an integer,
+	// or one outside a 64-bit integer's range.
+	NotInteger
+
+	// Overflow is an increment that would take a value outside a 64-bit
+	// integer's range.
+	Overflow
+
+	// TooLarge is a string that would grow past the longest a value may
+	// be, 512 MB.
+	TooLarge
+
+	// NotFloat is a score that is not a number.
+	NotFloat
+
+	// NotANumber is a score an increment would make no number: an
+	// infinity added to its opposite.
+	NotANumber
+}
+
+// Error returns the error reply for the failure.
+func (f ref Failure) Error() string {
+	return match *f {
+		WrongKind => "WRONGTYPE Operation against a key holding the wrong kind of value",
+		NotInteger => "ERR value is not an integer or out of range",
+		Overflow => "ERR increment or decrement would overflow",
+		TooLarge => "ERR string exceeds maximum allowed size (proto-max-bulk-len)",
+		NotFloat => "ERR value is not a valid float",
+		NotANumber => "ERR resulting score is not a number (NaN)",
+	}
+}

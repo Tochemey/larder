@@ -1,0 +1,24 @@
+// Copyright (c) 2026 Arsene Gandote
+// Use of this source code is governed by the MIT License
+// that can be found in the LICENSE file.
+
+package larder
+
+import (
+	"expect"
+	"time"
+)
+
+// A detached connection is the handler's: it is told the server let it
+// go, and reads and answers on its own.
+func TestServeDetach() {
+	server, log := startServer()
+	client := dialServer(ref server)
+
+	send(mut client, "DETACH\r\nECHO\r\n")
+	expect.EqualSlice(ref readReplies(mut client, 2), ref []string{"+detached\r\n", "$4\r\nECHO\r\n"})
+
+	time.Sleep(settleTime)
+	expect.ContainsElem(ref lines(ref log), "closed: detached")
+	_ = expect.IsOk(server.Close())
+}

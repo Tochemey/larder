@@ -1,0 +1,12 @@
+# The server snello build writes at the module's root, and the test
+# binaries snello test -c writes beside a package.
+/larder
+*.test
+
+.DS_Store
+Thumbs.db
+
+.idea/
+.vscode/
+*.iml
+.claude/

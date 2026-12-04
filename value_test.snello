@@ -1,0 +1,104 @@
+// Copyright (c) 2026 Arsene Gandote
+// Use of this source code is governed by the MIT License
+// that can be found in the LICENSE file.
+
+package larder
+
+import (
+	"expect"
+	"strings"
+)
+
+// How deep the test of nested arrays nests them, each array's head.
+const deepNesting = 10000
+const nestedArrayHead = "*1\r\n"
+
+// Each type of value, read whole, its data and its length.
+func TestReadNextValue() {
+	simple := readValue("+OK\r\nrest")
+	expect.True(simple.Type() == SimpleStringType)
+	expect.EqualText(simple.Text(), "OK")
+	expect.Equal(ref len(simple.Raw()), ref 5)
+
+	failure := readValue("-ERR no\r\n")
+	expect.True(failure.Type() == ErrorType)
+	expect.EqualText(failure.Text(), "ERR no")
+
+	number := readValue(":-42\r\n")
+	expect.True(number.Type() == IntegerType)
+	expect.Equal(ref expect.IsSome(number.Int()), ref i64(-42))
+
+	bulk := readValue("$5\r\na\r\nbc\r\n")
+	expect.True(bulk.Type() == BulkStringType)
+	expect.EqualText(bulk.Text(), "a\r\nbc")
+	expect.False(bulk.IsNull())
+
+	expect.True(readValue("$-1\r\n").IsNull())
+	expect.True(readValue("*-1\r\n").IsNull())
+	expect.Equal(ref readValue("*0\r\n").Len(), ref 0)
+
+	float := readValue("$4\r\n2.50\r\n")
+	expect.Equal(ref expect.IsSome(float.Float()), ref 2.5)
+	expect.IsNone(readValue("$3\r\nabc\r\n").Int())
+}
+
+// An array's elements are read in order, nested arrays among them, and
+// Get finds a value by its key in an array of pairs.
+func TestValueElements() {
+	array := readValue("*3\r\n:1\r\n*2\r\n$1\r\na\r\n+b\r\n$-1\r\n")
+	expect.Equal(ref array.Len(), ref 3)
+
+	kinds := []Type{}
+
+	for element := range array.Elements() {
+		kinds.Push(element.Type())
+	}
+
+	expect.EqualSlice(ref kinds, ref []Type{IntegerType, ArrayType, BulkStringType})
+
+	pairs := readValue("*4\r\n$4\r\nname\r\n$3\r\nana\r\n$3\r\nage\r\n:30\r\n")
+	expect.EqualText(expect.IsSome(pairs.Get("name")).Text(), "ana")
+	expect.Equal(ref expect.IsSome(expect.IsSome(pairs.Get("age")).Int()), ref i64(30))
+	expect.IsNone(pairs.Get("nosuch"))
+}
+
+// A value whose bytes have not all come is None, wherever it stops.
+func TestValueShort() {
+	for _, short := range []string{"", "+OK", "+OK\r", "$5\r\nab", "*2\r\n:1\r\n", "*2\r\n*1\r\n"} {
+		expect.IsNone(expect.IsOk(ReadNextValue(short.Bytes())))
+	}
+}
+
+// Arrays nested deep are read with no recursion, each element lent as
+// the rest of the bytes it was read from.
+func TestValueDeep() {
+	text := (strings.Repeat(nestedArrayHead, deepNesting) ?? "") + ":7\r\n"
+	value := readValue(ref text)
+	expect.Equal(ref len(value.Raw()), ref len(text))
+
+	inner := expect.IsSome(value.Elements().Next())
+	expect.Equal(ref inner.Len(), ref 1)
+	expect.EqualText(inner.Raw().Text(), ref text[len(nestedArrayHead):])
+}
+
+// Bytes that begin no value, and lengths no value has, are protocol
+// errors.
+func TestValueRefused() {
+	for _, c := range []refusedCase{
+		refusedCase{"?x\r\n", "Protocol error: expected a value's type, got '?'"},
+		refusedCase{":x\r\n", "Protocol error: invalid integer"},
+		refusedCase{"$-2\r\n", "Protocol error: invalid bulk length"},
+		refusedCase{"$3\r\nabcd\r\n", "Protocol error: invalid bulk length"},
+		refusedCase{"*-2\r\n", "Protocol error: invalid multibulk length"},
+		refusedCase{"+OK\n", "Protocol error: invalid message"},
+		refusedCase{"*1\r\n?\r\n", "Protocol error: expected a value's type, got '?'"},
+	} {
+		e := expect.IsErr(ReadNextValue(c.input.Bytes()))
+		expect.Equal(ref e.Error(), ref c.message)
+	}
+}
+
+// readValue reads the one value text starts with, which must be whole.
+func readValue(text ref string) Value {
+	return expect.IsSome(expect.IsOk(ReadNextValue(text.Bytes())))
+}

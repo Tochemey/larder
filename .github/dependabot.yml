@@ -1,0 +1,25 @@
+# Copyright (c) 2026 Arsene Gandote
+# Use of this source code is governed by the MIT License
+# that can be found in the LICENSE file.
+
+# Dependabot keeps the actions every workflow pins by commit current:
+# one pull request a week, early on Monday, its commit a Conventional
+# Commit of type ci, ci(deps): bump ..., which commitlint.config.mjs
+# lets through. The module requires nothing a bot knows: Larder
+# depends on Snello's standard library alone.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+      time: "05:00"
+      timezone: UTC
+    groups:
+      actions:
+        patterns: ["*"]
+    commit-message:
+      prefix: ci
+      include: scope
+    labels: [dependencies]

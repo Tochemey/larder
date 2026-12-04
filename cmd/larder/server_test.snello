@@ -1,0 +1,127 @@
+// Copyright (c) 2026 Arsene Gandote
+// Use of this source code is governed by the MIT License
+// that can be found in the LICENSE file.
+
+package main
+
+import (
+	"expect"
+	"net"
+	"strconv"
+	"strings"
+	"time"
+
+	"larder"
+	"store"
+)
+
+// The address the tests' servers listen on, a port the system picks,
+// the host a client dials, how long a client waits for a reply before
+// its test fails rather than hangs, and how many shards a test's keys
+// have.
+const testAddress = "127.0.0.1:0"
+const testHost = "127.0.0.1"
+const replyWait = 5 * time.Second
+const testShards = 4
+
+// The size of a test client's reads.
+const readSize = 4096
+
+// A session is a server a test started and a client connected to it.
+struct session {
+	server larder.Server<server, client>
+	client net.Conn
+	got    []byte
+}
+
+// A command is served by its name, without case; one the server does not
+// have, or given the wrong number of arguments, is answered as Redis
+// answers it.
+func TestDispatch() {
+	t := open()
+
+	expect.EqualText(ref t.ask("PiNg"), "+PONG\r\n")
+	expect.EqualText(ref t.ask("NOSUCH a"), "-ERR unknown command 'NOSUCH', with args beginning with: 'a' \r\n")
+	expect.EqualText(ref t.ask("GET"), "-ERR wrong number of arguments for 'get' command\r\n")
+	expect.EqualText(ref t.ask("GET a b"), "-ERR wrong number of arguments for 'get' command\r\n")
+
+	t.end()
+}
+
+// A name too long to be a command is an unknown one.
+func TestLongName() {
+	t := open()
+	name := strings.Repeat("x", maxCommandName+1) ?? ""
+
+	expect.HasPrefix(ref t.ask(ref name), "-ERR unknown command 'xxx")
+	t.end()
+}
+
+// arityHolds counts arguments as Redis's table does: exactly a positive
+// arity, at least a negative one's size.
+func TestArityHolds() {
+	expect.True(arityHolds(2, 2))
+	expect.False(arityHolds(2, 3))
+	expect.True(arityHolds(-2, 5))
+	expect.False(arityHolds(-3, 2))
+}
+
+// lowerASCII lowers ASCII letters alone.
+func TestLowerASCII() {
+	expect.True(lowerASCII('A') == 'a')
+	expect.True(lowerASCII('z') == 'z')
+	expect.True(lowerASCII('_') == '_')
+}
+
+// open starts a server in a task of its own and connects to it.
+func open() session {
+	server := larder.NewServer<server, client>(testAddress, newServer(store.New(testShards)))
+	spawn serve(server.Clone())
+
+	for server.Addr().IsNone() {
+		time.Sleep(time.Millisecond)
+	}
+
+	addr := expect.IsSome(server.Addr())
+	_, port := expect.IsOk(net.SplitHostPort(ref addr))
+	client := expect.IsOk(net.Dial(testHost, expect.IsOk(strconv.Atoi(port))))
+	_ = expect.IsOk(client.SetDeadline(time.Now().Add(replyWait)))
+
+	return session{server: server, client: client, got: []byte{}}
+}
+
+// serve serves a test's server until it is closed.
+func serve(server larder.Server<server, client>) {
+	_ = server.ListenAndServe()
+}
+
+// ask sends an inline command and returns its reply as it was written.
+func (t mut session) ask(line ref string) string {
+	_ = expect.IsOk(t.client.WriteString(line))
+	_ = expect.IsOk(t.client.WriteString("\r\n"))
+
+	return t.reply()
+}
+
+// reply reads the next reply whole and returns it as it was written.
+func (t mut session) reply() string {
+	buf := make([]byte, readSize)
+
+	for {
+		if value := expect.IsOk(larder.ReadNextValue(ref t.got)) {
+			text := value.Raw().Text().Clone()
+			t.got = t.got[text.Len():].Clone()
+
+			return text
+		}
+
+		n := expect.IsOk(t.client.Read(mut buf))
+		expect.True(n > 0)
+		t.got.Extend(buf[0:n])
+	}
+}
+
+// end closes the server.
+func (t mut session) end() {
+	_ = expect.IsOk(t.server.Close())
+}

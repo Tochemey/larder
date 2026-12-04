@@ -1,0 +1,86 @@
+// Copyright (c) 2026 Arsene Gandote
+// Use of this source code is governed by the MIT License
+// that can be found in the LICENSE file.
+
+package larder
+
+import (
+	"expect"
+	"math"
+)
+
+// A double is written as Redis writes one: by name when it has no
+// digits, as an integer when it is whole and not too large, and in its
+// fewest digits otherwise, with an exponent only when it is very large
+// or very small.
+func TestAppendDouble() {
+	cases := [](f64, string){
+		(1.5, "1.5"),
+		(-2.5, "-2.5"),
+		(0.1, "0.1"),
+		(0.0001, "0.0001"),
+		(1234567.5, "1234567.5"),
+		(1700000000, "1700000000"),
+		(1e17, "100000000000000000"),
+		(-4611686018427387904, "-4611686018427387904"),
+		(5e18, "5e+18"),
+		(1.2345678901234568e20, "123456789012345680000"),
+		(1e21, "1e+21"),
+		(1e-7, "1e-7"),
+		(1.5e-10, "1.5e-10"),
+		(1e300, "1e+300"),
+		(0, "0"),
+		(-0.0, "-0"),
+		(math.Inf(1), "inf"),
+		(math.Inf(-1), "-inf"),
+		(math.NaN(), "nan"),
+	}
+
+	for _, wanted := range cases {
+		value, text := wanted
+		got := []byte{}
+		appendDouble(mut got, value)
+		expect.EqualText(got.Text(), ref text)
+	}
+}
+
+// AppendBulkFloat writes the text as a bulk string.
+func TestAppendBulkFloat() {
+	b := "*1\r\n".Bytes().Clone()
+	AppendBulkFloat(mut b, 1e21)
+	expect.EqualText(b.Text(), "*1\r\n$5\r\n1e+21\r\n")
+}
+
+// digitsOf reads a number's significant digits and where its point
+// goes.
+func TestDigitsOf() {
+	scaled := digitsOf("1.5e+06".Bytes())
+	expect.EqualText(scaled.digits[0:scaled.count].Text(), "15")
+	expect.Equal(ref scaled.exponent, ref 5)
+
+	small := digitsOf("0.0012".Bytes())
+	expect.EqualText(small.digits[0:small.count].Text(), "12")
+	expect.Equal(ref small.exponent, ref -4)
+}
+
+// An f32 is laid out as a double is, in the fewest digits that read
+// back as the f32.
+func TestAppendSingle() {
+	cases := [](f32, string){
+		(0.1, "0.1"),
+		(1234567.5, "1234567.5"),
+		(16777216, "16777216"),
+		(1e-7, "1e-7"),
+	}
+
+	for _, wanted := range cases {
+		value, text := wanted
+		got := []byte{}
+		appendNumber(mut got, f64(value), true)
+		expect.EqualText(got.Text(), ref text)
+	}
+
+	infinite := []byte{}
+	appendNumber(mut infinite, f64(math.Inf(1)), true)
+	expect.EqualText(infinite.Text(), "inf")
+}

@@ -1,0 +1,158 @@
+// Copyright (c) 2026 Arsene Gandote
+// Use of this source code is governed by the MIT License
+// that can be found in the LICENSE file.
+
+package store
+
+import "time"
+
+// What a key holds.
+enum Kind impl Copy, Eq {
+	// Text is a string, an integer among them.
+	Text
+
+	// Sorted is a sorted set.
+	Sorted
+}
+
+// Name returns the name Redis's TYPE gives the kind: "string" or
+// "zset".
+func (k Kind) Name() string {
+	return match k {
+		Text => "string",
+		Sorted => "zset",
+	}
+}
+
+// ExpireOptions say when Expire gives a key its expiry, as the options
+// of Redis's EXPIRE say; every one set must hold, and the zero value
+// gives it always.
+//
+//	store.ExpireOptions{IfSet: true, IfSooner: true}
+struct ExpireOptions impl Copy {
+	// IfNone gives it only to a key with no expiry: NX.
+	IfNone bool
+
+	// IfSet gives it only to a key with an expiry: XX.
+	IfSet bool
+
+	// IfLater gives it only when it is later than the key's expiry,
+	// which no expiry never is: GT.
+	IfLater bool
+
+	// IfSooner gives it only when it is sooner than the key's expiry,
+	// which no expiry always is: LT.
+	IfSooner bool
+}
+
+// allows reports whether the options let a key whose deadline is
+// current be given deadline.
+func (o ExpireOptions) allows(current i64, deadline i64) bool {
+	none := current == noDeadline
+
+	return match {
+		o.IfNone && !none => false,
+		o.IfSet && none => false,
+		o.IfLater && (none || deadline <= current) => false,
+		o.IfSooner && !none && deadline >= current => false,
+		_ => true,
+	}
+}
+
+// How long a key has left.
+enum Lifetime impl Copy, Eq {
+	// Missing is a key that is not there.
+	Missing
+
+	// Forever is a key with no expiry.
+	Forever
+
+	// Left is the time a key has before it expires.
+	Left(time.Duration)
+}
+
+// Delete takes key out, and reports whether it was there.
+func (s ref Store) Delete(key ref []byte) bool {
+	guard := s.shardOf(key).Write()
+	shard := guard.Get()
+	shard.dropIfPast(key, s.clock)
+
+	return shard.remove(key).IsSome()
+}
+
+// Exists reports whether key is there.
+func (s ref Store) Exists(key ref []byte) bool {
+	guard := s.shardOf(key).Read()
+	return guard.Get().live(key, s.clock).IsSome()
+}
+
+// KindOf returns what key holds, or None when it is missing.
+func (s ref Store) KindOf(key ref []byte) Kind? {
+	guard := s.shardOf(key).Read()
+	found := guard.Get().live(key, s.clock)?
+
+	return match found.value {
+		text(_) => Some(Text),
+		sorted(_) => Some(Sorted),
+	}
+}
+
+// Expire makes key expire after d, as options let it, and reports
+// whether it did: false for a key that is missing or that options keep
+// from changing. A d of zero or less takes the key out at once.
+func (s ref Store) Expire(key ref []byte, d time.Duration, options ExpireOptions) bool {
+	guard := s.shardOf(key).Write()
+	shard := guard.Get()
+	found := shard.liveMut(key, s.clock) ?? return false
+
+	now := s.clock.now()
+	deadline := deadlineAfter(now, d)
+	if !options.allows(found.deadline, deadline) {
+		return false
+	}
+
+	if deadline <= now {
+		_ = shard.remove(key)
+		return true
+	}
+
+	found.deadline = deadline
+	shard.track(key, deadline)
+
+	return true
+}
+
+// Persist takes key's expiry away, and reports whether it had one.
+func (s ref Store) Persist(key ref []byte) bool {
+	guard := s.shardOf(key).Write()
+	shard := guard.Get()
+	found := shard.liveMut(key, s.clock) ?? return false
+
+	if found.deadline == noDeadline {
+		return false
+	}
+
+	found.deadline = noDeadline
+	shard.track(key, noDeadline)
+
+	return true
+}
+
+// Remaining returns how long key has left, the clock read once, so that
+// a key alive when it is looked at is never told missing.
+func (s ref Store) Remaining(key ref []byte) Lifetime {
+	guard := s.shardOf(key).Read()
+	found := guard.Get().keys.Get(key.Text()) ?? return Missing
+
+	if found.deadline == noDeadline {
+		return Forever
+	}
+
+	left := found.deadline - s.clock.now()
+
+	if left <= 0 {
+		return Missing
+	}
+
+	return Left(time.Duration(left) * time.Millisecond)
+}

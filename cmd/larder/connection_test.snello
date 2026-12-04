@@ -1,0 +1,70 @@
+// Copyright (c) 2026 Arsene Gandote
+// Use of this source code is governed by the MIT License
+// that can be found in the LICENSE file.
+
+package main
+
+import (
+	"expect"
+	"strings"
+)
+
+// PING, ECHO and SELECT.
+func TestPingEchoSelect() {
+	t := open()
+
+	expect.EqualText(ref t.ask("PING"), "+PONG\r\n")
+	expect.EqualText(ref t.ask("PING hello"), "$5\r\nhello\r\n")
+	expect.EqualText(ref t.ask("PING a b"), "-ERR wrong number of arguments for 'ping' command\r\n")
+	expect.EqualText(ref t.ask("ECHO hi"), "$2\r\nhi\r\n")
+
+	expect.EqualText(ref t.ask("SELECT 0"), "+OK\r\n")
+	expect.EqualText(ref t.ask("SELECT 1"), "-ERR DB index is out of range\r\n")
+	expect.EqualText(ref t.ask("SELECT one"), "-ERR value is not an integer or out of range\r\n")
+	expect.EqualText(ref t.ask("SELECT 99999999999"), "-ERR value is out of range, value must between -2147483648 and 2147483647\r\n")
+
+	t.end()
+}
+
+// CLIENT names a connection, takes a library's facts, and refuses what
+// it does not have.
+func TestClient() {
+	t := open()
+
+	expect.EqualText(ref t.ask("CLIENT GETNAME"), "$-1\r\n")
+	expect.EqualText(ref t.ask("CLIENT SETNAME worker"), "+OK\r\n")
+	expect.EqualText(ref t.ask("CLIENT GETNAME"), "$6\r\nworker\r\n")
+	expect.EqualText(ref t.ask("CLIENT SETNAME \"two words\""), "-ERR Client names cannot contain spaces, newlines or special characters.\r\n")
+	expect.EqualText(ref t.ask("CLIENT SETINFO lib-name larder-test"), "+OK\r\n")
+	expect.EqualText(ref t.ask("CLIENT GETNAME extra"), "-ERR wrong number of arguments for 'client|getname' command\r\n")
+	expect.EqualText(ref t.ask("CLIENT SETNAME"), "-ERR wrong number of arguments for 'client|setname' command\r\n")
+	expect.EqualText(ref t.ask("CLIENT SETINFO lib-name"), "-ERR wrong number of arguments for 'client|setinfo' command\r\n")
+	expect.EqualText(ref t.ask("CLIENT KILL"), "-ERR unknown subcommand 'KILL'. Try CLIENT HELP.\r\n")
+
+	t.end()
+}
+
+// QUIT answers OK and ends the connection.
+func TestQuit() {
+	t := open()
+
+	expect.EqualText(ref t.ask("QUIT"), "+OK\r\n")
+	buf := make([]byte, 1)
+	expect.True(match t.client.Read(mut buf) {
+		Ok(count) => count == 0,
+		Err(_) => true,
+	})
+
+	t.end()
+}
+
+// A subcommand's name is sent back cut at 128 bytes, as Redis cuts it.
+func TestLongSubcommand() {
+	t := open()
+	long := strings.Repeat("y", 200) ?? ""
+
+	expect.EqualText(ref t.ask(ref ("CLIENT " + long)), ref ("-ERR unknown subcommand '" + long[0:maxEchoed] + "'. Try CLIENT HELP.\r\n"))
+	expect.EqualText(ref t.ask("CONFIG SET save x"), "-ERR unknown subcommand 'SET'. Try CONFIG HELP.\r\n")
+
+	t.end()
+}

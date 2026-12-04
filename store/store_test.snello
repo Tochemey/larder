@@ -1,0 +1,77 @@
+// Copyright (c) 2026 Arsene Gandote
+// Use of this source code is governed by the MIT License
+// that can be found in the LICENSE file.
+
+package store
+
+import (
+	"expect"
+	"time"
+)
+
+// How long a test's key lives, and how long a test waits for it to be
+// past.
+const shortLife = 2 * time.Millisecond
+const outlive = 10 * time.Millisecond
+
+// New takes the count of shards up to a power of two between 1 and
+// 4096.
+func TestNewShards() {
+	expect.Len(New(0).shards.Get(), 1)
+	expect.Len(New(3).shards.Get(), 4)
+	expect.Len(New(64).shards.Get(), 64)
+	expect.Len(New(1000000).shards.Get(), maxShards)
+}
+
+// A clone is the same keyspace.
+func TestClone() {
+	first := New(4)
+	second := first.Clone()
+	_ = expect.IsOk(second.Set("k".Bytes(), "v".Bytes(), SetOptions{}))
+
+	expect.True(first.Exists("k".Bytes()))
+}
+
+// Size counts the keys of every shard, and Clear takes them all out.
+func TestSizeAndClear() {
+	keys := New(8)
+	for _, name := range []string{"a", "b", "c", "d", "e"} {
+		_ = expect.IsOk(keys.Set(name.Bytes(), "v".Bytes(), SetOptions{}))
+	}
+
+	expect.Equal(ref keys.Size(), ref 5)
+
+	keys.Clear()
+	expect.Equal(ref keys.Size(), ref 0)
+	expect.False(keys.Exists("a".Bytes()))
+}
+
+// Sweep takes out the keys past their expiry that nothing read, and
+// leaves the others.
+func TestSweep() {
+	keys := New(2)
+	_ = expect.IsOk(keys.Set("short".Bytes(), "v".Bytes(), SetOptions{Expiry: After(shortLife)}))
+	_ = expect.IsOk(keys.Set("long".Bytes(), "v".Bytes(), SetOptions{Expiry: After(time.Hour)}))
+	_ = expect.IsOk(keys.Set("always".Bytes(), "v".Bytes(), SetOptions{}))
+
+	time.Sleep(outlive)
+
+	expect.Equal(ref keys.Sweep(), ref 1)
+	expect.Equal(ref keys.Size(), ref 2)
+	expect.Equal(ref keys.Sweep(), ref 0)
+}
+
+// A deadline is the duration after now, a past one for a duration of
+// zero or less, and the last one for a duration too long for the clock.
+func TestDeadlineAfter() {
+	expect.Equal(ref deadlineAfter(100, 5*time.Millisecond), ref i64(105))
+	expect.Equal(ref deadlineAfter(100, 0), ref i64(100))
+	expect.Equal(ref deadlineAfter(100, -time.Second), ref i64(100))
+	expect.Equal(ref deadlineAfter(lastDeadline-1, time.Second), ref lastDeadline)
+}
+
+// The clock never reads noDeadline.
+func TestClockNow() {
+	c := clock{start: time.Now()}
+	expect.True(c.now() > noDeadline)
+}

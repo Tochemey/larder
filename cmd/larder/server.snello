@@ -1,0 +1,146 @@
+// Copyright (c) 2026 Arsene Gandote
+// Use of this source code is governed by the MIT License
+// that can be found in the LICENSE file.
+
+package main
+
+import (
+	"time"
+
+	"larder"
+	"store"
+)
+
+// The longest command name: a name is looked up by its lower case
+// written into a buffer of this size, so that a command is dispatched
+// with nothing allocated; a longer one is no command.
+const maxCommandName = 64
+
+// What a client is told of a command given the wrong number of
+// arguments.
+const arityPrefix = "ERR wrong number of arguments for '"
+const arityEnd = "' command"
+
+// The distance from an upper-case ASCII letter to its lower case.
+const caseDistance byte = 'a' - 'A'
+
+// A server is the handler of every connection: the keys, and the table
+// of the commands it serves.
+struct server impl larder.Handler<client> {
+	keys     store.Store
+	commands map[string]command
+	started  time.Time
+}
+
+// newServer returns the handler that serves keys.
+func newServer(keys store.Store) server {
+	return server{keys: keys, commands: commandTable(), started: time.Now()}
+}
+
+// ServeRESP serves cmd by the command its name names, once its number
+// of arguments is checked; a command the server does not have is
+// answered as Redis answers it.
+func (s ref server) ServeRESP(conn mut larder.Conn<client>, cmd ref larder.Command) {
+	name := cmd.Name()
+
+	if len(name) > maxCommandName {
+		conn.WriteUnknownCommand(cmd)
+		return
+	}
+
+	lowered := [maxCommandName]byte{}
+
+	for i, b := range name {
+		lowered[i] = lowerASCII(b)
+	}
+
+	key := lowered[0:len(name)].Text()
+
+	found := s.commands.Get(key) ?? {
+		conn.WriteUnknownCommand(cmd)
+		return
+	}
+
+	if !arityHolds(found.arity, cmd.Len()) {
+		writeArity(mut conn, key)
+		return
+	}
+
+	found.serve(s, mut conn, cmd)
+}
+
+// A client is what the server keeps for each connection.
+struct client {
+	name string
+}
+
+// A command is a function that serves one command, and the number of
+// arguments it takes, its name among them: exactly arity when it is
+// positive, at least -arity when it is negative, as Redis counts them.
+struct command {
+	serve func(s ref server, conn mut larder.Conn<client>, cmd ref larder.Command)
+	arity int
+}
+
+// arityHolds reports whether count arguments are what arity asks for.
+func arityHolds(arity int, count int) bool {
+	if arity < 0 {
+		return count >= -arity
+	}
+
+	return count == arity
+}
+
+// lowerASCII returns the lower case of an ASCII letter, and any other
+// byte as it is.
+func lowerASCII(b byte) byte {
+	if b >= 'A' && b <= 'Z' {
+		return b + caseDistance
+	}
+
+	return b
+}
+
+// commandTable returns every command the server serves, by name.
+func commandTable() map[string]command {
+	return map[string]command{
+		"ping": command{serve: ping, arity: -1},
+		"echo": command{serve: echo, arity: 2},
+		"quit": command{serve: quit, arity: -1},
+		"select": command{serve: selectDatabase, arity: 2},
+		"client": command{serve: clientCommand, arity: -2},
+		"get": command{serve: get, arity: 2},
+		"set": command{serve: set, arity: -3},
+		"setnx": command{serve: setIfAbsent, arity: 3},
+		"getdel": command{serve: getDelete, arity: 2},
+		"mget": command{serve: getMany, arity: -2},
+		"mset": command{serve: setMany, arity: -3},
+		"append": command{serve: appendValue, arity: 3},
+		"strlen": command{serve: length, arity: 2},
+		"incr": command{serve: increment, arity: 2},
+		"decr": command{serve: decrement, arity: 2},
+		"incrby": command{serve: incrementBy, arity: 3},
+		"decrby": command{serve: decrementBy, arity: 3},
+		"del": command{serve: delete, arity: -2},
+		"exists": command{serve: exists, arity: -2},
+		"expire": command{serve: expire, arity: -3},
+		"pexpire": command{serve: expireMillis, arity: -3},
+		"ttl": command{serve: remaining, arity: 2},
+		"pttl": command{serve: remainingMillis, arity: 2},
+		"persist": command{serve: persist, arity: 2},
+		"type": command{serve: kindOf, arity: 2},
+		"dbsize": command{serve: size, arity: 1},
+		"flushall": command{serve: flushAll, arity: -1},
+		"flushdb": command{serve: flushAll, arity: -1},
+		"zadd": command{serve: zadd, arity: -4},
+		"zrem": command{serve: zrem, arity: -3},
+		"zincrby": command{serve: zincrby, arity: 4},
+		"zscore": command{serve: zscore, arity: 3},
+		"zrank": command{serve: zrank, arity: -3},
+		"zcard": command{serve: zcard, arity: 2},
+		"zrange": command{serve: zrange, arity: -4},
+		"info": command{serve: info, arity: -1},
+		"config": command{serve: config, arity: -2},
+		"command": command{serve: commandCommand, arity: -1},
+	}
+}

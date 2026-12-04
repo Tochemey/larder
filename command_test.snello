@@ -1,0 +1,40 @@
+// Copyright (c) 2026 Arsene Gandote
+// Use of this source code is governed by the MIT License
+// that can be found in the LICENSE file.
+
+package larder
+
+import "expect"
+
+// Is compares the name without case, and ArgIs any argument; an index
+// past the last argument is no word.
+func TestCommandIs() {
+	parsed := expect.IsOk(Parse("*3\r\n$3\r\nSeT\r\n$1\r\nk\r\n$2\r\nNx\r\n".Bytes()))
+	cmd := parsed.Command()
+
+	expect.True(cmd.Is("set"))
+	expect.False(cmd.Is("se"))
+	expect.False(cmd.Is("get"))
+	expect.True(cmd.ArgIs(2, "nx"))
+	expect.False(cmd.ArgIs(2, "xx"))
+	expect.False(cmd.ArgIs(3, "nx"))
+	expect.False(cmd.ArgIs(-1, "set"))
+}
+
+// A command lends its arguments, its name first, and counts them.
+func TestCommandArgs() {
+	parsed := expect.IsOk(Parse("GET key\r\n".Bytes()))
+	cmd := parsed.Command()
+
+	expect.Equal(ref cmd.Len(), ref 2)
+	expect.EqualText(cmd.Name().Text(), "GET")
+	expect.EqualText(expect.IsSome(cmd.Arg(1)).Text(), "key")
+	expect.True(cmd.Arg(2).IsNone())
+
+	names := []string{}
+	for arg := range cmd.Args() {
+		names.Push(arg.Text().Clone())
+	}
+
+	expect.EqualSlice(ref names, ref []string{"GET".Clone(), "key".Clone()})
+}

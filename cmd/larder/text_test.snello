@@ -1,0 +1,125 @@
+// Copyright (c) 2026 Arsene Gandote
+// Use of this source code is governed by the MIT License
+// that can be found in the LICENSE file.
+
+package main
+
+import (
+	"expect"
+	"strconv"
+	"time"
+)
+
+// GET answers a value, the null reply for a missing key, and SET's
+// conditions answer as Redis's do.
+func TestGetAndSet() {
+	t := open()
+
+	expect.EqualText(ref t.ask("GET k"), "$-1\r\n")
+	expect.EqualText(ref t.ask("SET k v"), "+OK\r\n")
+	expect.EqualText(ref t.ask("GET k"), "$1\r\nv\r\n")
+
+	expect.EqualText(ref t.ask("SET k w NX"), "$-1\r\n")
+	expect.EqualText(ref t.ask("SET other w XX"), "$-1\r\n")
+	expect.EqualText(ref t.ask("SET k w XX GET"), "$1\r\nv\r\n")
+	expect.EqualText(ref t.ask("SET fresh w GET"), "$-1\r\n")
+	expect.EqualText(ref t.ask("GET k"), "$1\r\nw\r\n")
+
+	t.end()
+}
+
+// SET's expiries and the words it refuses.
+func TestSetOptions() {
+	t := open()
+
+	expect.EqualText(ref t.ask("SET k v EX 100"), "+OK\r\n")
+	expect.EqualText(ref t.ask("TTL k"), ":100\r\n")
+	expect.EqualText(ref t.ask("SET k v PX 5000 KEEPTTL"), "-ERR syntax error\r\n")
+	expect.EqualText(ref t.ask("SET k v KEEPTTL"), "+OK\r\n")
+	expect.EqualText(ref t.ask("TTL k"), ":100\r\n")
+	expect.EqualText(ref t.ask("SET k v"), "+OK\r\n")
+	expect.EqualText(ref t.ask("TTL k"), ":-1\r\n")
+
+	expect.EqualText(ref t.ask("SET k v NX XX"), "-ERR syntax error\r\n")
+	expect.EqualText(ref t.ask("SET k v EX"), "-ERR syntax error\r\n")
+	expect.EqualText(ref t.ask("SET k v BOGUS"), "-ERR syntax error\r\n")
+	expect.EqualText(ref t.ask("SET k v EX ten"), "-ERR value is not an integer or out of range\r\n")
+	expect.EqualText(ref t.ask("SET k v PX 0"), "-ERR invalid expire time in 'set' command\r\n")
+	expect.EqualText(ref t.ask("SET k v EX 9223372036854775807"), "-ERR invalid expire time in 'set' command\r\n")
+
+	t.end()
+}
+
+// SETNX, GETDEL, MSET and MGET.
+func TestManyAndOnce() {
+	t := open()
+
+	expect.EqualText(ref t.ask("SETNX k v"), ":1\r\n")
+	expect.EqualText(ref t.ask("SETNX k w"), ":0\r\n")
+	expect.EqualText(ref t.ask("GETDEL k"), "$1\r\nv\r\n")
+	expect.EqualText(ref t.ask("GETDEL k"), "$-1\r\n")
+
+	expect.EqualText(ref t.ask("MSET a 1 b 2"), "+OK\r\n")
+	expect.EqualText(ref t.ask("MSET a 1 b"), "-ERR wrong number of arguments for 'mset' command\r\n")
+	expect.EqualText(ref t.ask("MGET a missing b"), "*3\r\n$1\r\n1\r\n$-1\r\n$1\r\n2\r\n")
+
+	t.end()
+}
+
+// APPEND and STRLEN.
+func TestAppendAndLength() {
+	t := open()
+
+	expect.EqualText(ref t.ask("APPEND k ab"), ":2\r\n")
+	expect.EqualText(ref t.ask("APPEND k cd"), ":4\r\n")
+	expect.EqualText(ref t.ask("STRLEN k"), ":4\r\n")
+	expect.EqualText(ref t.ask("STRLEN missing"), ":0\r\n")
+
+	t.end()
+}
+
+// INCR, DECR, INCRBY and DECRBY, and the errors they give.
+func TestIncrements() {
+	t := open()
+
+	expect.EqualText(ref t.ask("INCR n"), ":1\r\n")
+	expect.EqualText(ref t.ask("INCRBY n 10"), ":11\r\n")
+	expect.EqualText(ref t.ask("DECR n"), ":10\r\n")
+	expect.EqualText(ref t.ask("DECRBY n 15"), ":-5\r\n")
+
+	expect.EqualText(ref t.ask("INCRBY n ten"), "-ERR value is not an integer or out of range\r\n")
+	expect.EqualText(ref t.ask("DECRBY n -9223372036854775808"), "-ERR decrement would overflow\r\n")
+
+	expect.EqualText(ref t.ask("SET word ten"), "+OK\r\n")
+	expect.EqualText(ref t.ask("INCR word"), "-ERR value is not an integer or out of range\r\n")
+
+	expect.EqualText(ref t.ask("SET top 9223372036854775807"), "+OK\r\n")
+	expect.EqualText(ref t.ask("INCR top"), "-ERR increment or decrement would overflow\r\n")
+
+	t.end()
+}
+
+// SET takes an option twice, its last value counting, reads every
+// option before its expiry's value, and takes EXAT and PXAT.
+func TestSetOptionsAsRedis() {
+	t := open()
+
+	expect.EqualText(ref t.ask("SET k v NX NX"), "+OK\r\n")
+	expect.EqualText(ref t.ask("SET k v EX 10 EX 20"), "+OK\r\n")
+	expect.EqualText(ref t.ask("TTL k"), ":20\r\n")
+	expect.EqualText(ref t.ask("SET k v KEEPTTL KEEPTTL"), "+OK\r\n")
+	expect.EqualText(ref t.ask("TTL k"), ":20\r\n")
+	expect.EqualText(ref t.ask("SET k v EX abc FOO"), "-ERR syntax error\r\n")
+	expect.EqualText(ref t.ask("SET k v EX 10 PX 10"), "-ERR syntax error\r\n")
+	expect.EqualText(ref t.ask("SET k v PX 9223372036854775807"), "-ERR invalid expire time in 'set' command\r\n")
+
+	future := strconv.Itoa(int(time.Now().Unix()) + 100)
+	expect.EqualText(ref t.ask(ref ("SET k v EXAT " + future)), "+OK\r\n")
+	left := t.ask("TTL k")
+	expect.True(left == ":100\r\n" || left == ":99\r\n")
+
+	expect.EqualText(ref t.ask("SET k v PXAT 1000"), "+OK\r\n")
+	expect.EqualText(ref t.ask("EXISTS k"), ":0\r\n")
+
+	t.end()
+}

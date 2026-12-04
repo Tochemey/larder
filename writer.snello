@@ -1,0 +1,209 @@
+// Copyright (c) 2026 Arsene Gandote
+// Use of this source code is governed by the MIT License
+// that can be found in the LICENSE file.
+
+package larder
+
+import "io"
+
+// The largest buffer kept after a flush: one grown past it by a large
+// reply is let go, so that a connection that once answered a large
+// reply does not hold its memory for its life.
+const maxBufferKept = 256 * 1024
+
+// The message of a negative length given to WriteBulkFrom.
+const negativeLengthText = "a bulk string's length is negative"
+
+// A ReplyWriter writes replies into a buffer, out, which its type
+// flushes: a Writer, a connection and a detached connection all write
+// their replies through it. The writes never fail; a flush says whether
+// the bytes left.
+trait ReplyWriter {
+	var out []byte
+
+	// WriteError writes the error reply message, "-message\r\n", each
+	// line break in it written as a space. By Redis's convention its
+	// first word is the error's kind in capitals: "ERR unknown command".
+	func (r mut Self) WriteError(message ref string) {
+		AppendError(mut r.out, message)
+	}
+
+	// WriteString writes the simple string s, "+s\r\n", each line break
+	// in it written as a space.
+	func (r mut Self) WriteString(s ref string) {
+		AppendString(mut r.out, s)
+	}
+
+	// WriteBulk writes b as a bulk string, which may hold any bytes.
+	func (r mut Self) WriteBulk(b ref []byte) {
+		AppendBulk(mut r.out, b)
+	}
+
+	// WriteBulkString writes s as a bulk string.
+	func (r mut Self) WriteBulkString(s ref string) {
+		AppendBulkString(mut r.out, s)
+	}
+
+	// WriteInt writes the integer reply n.
+	func (r mut Self) WriteInt(n int) {
+		AppendInt(mut r.out, i64(n))
+	}
+
+	// WriteInt64 writes the integer reply n.
+	func (r mut Self) WriteInt64(n i64) {
+		AppendInt(mut r.out, n)
+	}
+
+	// WriteUint64 writes the integer reply n.
+	func (r mut Self) WriteUint64(n u64) {
+		AppendUint(mut r.out, n)
+	}
+
+	// WriteArray writes the head of an array of count elements; the
+	// caller writes the count elements after it.
+	func (r mut Self) WriteArray(count int) {
+		AppendArray(mut r.out, count)
+	}
+
+	// WriteBulkFloat writes f as a bulk string, as Redis writes a
+	// double: AppendBulkFloat.
+	func (r mut Self) WriteBulkFloat(f f64) {
+		AppendBulkFloat(mut r.out, f)
+	}
+
+	// WriteNull writes the null bulk string, which a client reads as no
+	// value.
+	func (r mut Self) WriteNull() {
+		AppendNull(mut r.out)
+	}
+
+	// WriteNullArray writes the null array, which a client reads as no
+	// array.
+	func (r mut Self) WriteNullArray() {
+		AppendNullArray(mut r.out)
+	}
+
+	// WriteUnknownCommand writes the error Redis answers a command it
+	// does not have: "ERR unknown command 'FOO', with args beginning
+	// with: 'a' 'b' ", the name and the arguments cut, as Redis cuts
+	// them, so that a long one is not sent back whole.
+	func (r mut Self) WriteUnknownCommand(cmd ref Command) {
+		message := []byte{}
+		appendUnknownCommand(mut message, cmd)
+		AppendError(mut r.out, message.Text())
+	}
+
+	// WriteRaw writes data as it is, which must be whole replies.
+	func (r mut Self) WriteRaw(data ref []byte) {
+		r.out.Extend(data)
+	}
+
+	// WriteAny writes v as the reply its type calls for, as AppendAny
+	// chooses it when the program is compiled.
+	func (r mut Self) WriteAny<T>(v ref T) {
+		AppendAny(mut r.out, v)
+	}
+}
+
+// A Writer writes replies to w, buffered until Flush: a connection's
+// replies to a batch of commands go out in one write.
+//
+//	out := larder.NewWriter(conn)
+//	out.WriteString("OK")
+//	out.Flush()?
+struct Writer<W: io.Writer> impl ReplyWriter {
+	w W
+}
+
+// NewWriter returns a Writer of replies to w, which it takes.
+func NewWriter<W: io.Writer>(w W) Writer<W> {
+	return Writer<W>{w: w, out: []byte{}}
+}
+
+// WriteBulkFrom writes a bulk string of n bytes read from r: the replies
+// before it are flushed, and the bytes copied from r to w as they are
+// read, so that a large value is never held whole. It fails with an
+// Error of Kind UnexpectedEOF when r ends before n bytes, the
+// destination then holding a reply cut short, which its reader cannot
+// read past: a server closes the connection.
+func (w mut Writer<W>) WriteBulkFrom<R: io.Reader>(n i64, r mut R) Result<(), io.Error> {
+	return writeBulkFrom(mut w.w, mut w.out, n, mut r)
+}
+
+// Buffer returns the replies written and not yet flushed.
+func (w ref Writer<W>) Buffer() ref []byte {
+	return ref w.out
+}
+
+// SetBuffer replaces the replies written and not yet flushed with b.
+func (w mut Writer<W>) SetBuffer(b ref []byte) {
+	w.out.Clear()
+	w.out.Extend(b)
+}
+
+// Flush writes every reply written since the last flush to w, and
+// returns the error that stopped it; a write that takes no byte and
+// reports none is an error too. The buffer is emptied either way.
+func (w mut Writer<W>) Flush() Result<(), io.Error> {
+	return flushReplies(mut w.w, mut w.out)
+}
+
+// Inner lends the destination the replies are written to.
+func (w mut Writer<W>) Inner() mut W {
+	return mut w.w
+}
+
+// flushReplies writes out to w whole, and empties it.
+func flushReplies<W: io.Writer>(w mut W, out mut []byte) Result<(), io.Error> {
+	at := 0
+
+	for at < len(out) {
+		written := w.Write(ref out[at:])
+
+		match written {
+			Ok(n) => {
+				if n == 0 {
+					emptyBuffer(mut out)
+					return Err(io.ShortWrite())
+				}
+
+				at += n
+			},
+			Err(e) => {
+				emptyBuffer(mut out)
+				return Err(e)
+			},
+		}
+	}
+
+	emptyBuffer(mut out)
+	return Ok(())
+}
+
+// writeBulkFrom writes the head of a bulk string of n bytes into out,
+// flushes it to w with what came before, copies n bytes from r to w,
+// and writes the bulk string's end into out.
+func writeBulkFrom<W: io.Writer, R: io.Reader>(w mut W, out mut []byte, n i64, r mut R) Result<(), io.Error> {
+	if n < 0 {
+		return Err(io.NewError("write", "", negativeLengthText, io.Other))
+	}
+
+	appendHead(mut out, bulkStringMark, int(n))
+	flushReplies(mut w, mut out)?
+
+	_ = io.CopyN(mut w, mut r, n)?
+	out.Extend(lineEnd.Bytes())
+
+	return Ok(())
+}
+
+// emptyBuffer empties a buffer of replies, letting it go when a large
+// reply grew it past maxBufferKept.
+func emptyBuffer(out mut []byte) {
+	if cap(out) > maxBufferKept {
+		*out = []byte{}
+		return
+	}
+
+	out.Clear()
+}

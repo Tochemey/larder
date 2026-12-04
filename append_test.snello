@@ -1,0 +1,43 @@
+// Copyright (c) 2026 Arsene Gandote
+// Use of this source code is governed by the MIT License
+// that can be found in the LICENSE file.
+
+package larder
+
+import "expect"
+
+// Every reply the Append functions write, byte for byte.
+func TestAppend() {
+	b := []byte{}
+	AppendUint(mut b, 0)
+	AppendUint(mut b, 18446744073709551615)
+	AppendInt(mut b, -42)
+	AppendArray(mut b, 2)
+	AppendBulk(mut b, "a\r\nb".Bytes())
+	AppendBulk(mut b, "".Bytes())
+	AppendBulkString(mut b, "hey")
+	AppendString(mut b, "two\r\nlines")
+	AppendError(mut b, "ERR bad\nthing")
+	AppendOK(mut b)
+	AppendNull(mut b)
+	AppendNullArray(mut b)
+	AppendTile38(mut b, "{\"ok\":true}".Bytes())
+	AppendBulkFloat(mut b, 1.5)
+	AppendBulkFloat(mut b, 0.1)
+	AppendBulkInt(mut b, -12)
+	AppendBulkUint(mut b, 7)
+	expect.EqualText(b.Text(), ":0\r\n:18446744073709551615\r\n:-42\r\n*2\r\n$4\r\na\r\nb\r\n$0\r\n\r\n$3\r\nhey\r\n+two  lines\r\n-ERR bad thing\r\n+OK\r\n$-1\r\n*-1\r\n$11 {\"ok\":true}\r\n$3\r\n1.5\r\n$3\r\n0.1\r\n$3\r\n-12\r\n$1\r\n7\r\n")
+}
+
+// A bulk string of an integer counts its digits right at the edges:
+// zero, a power of ten, the least i64 and the largest u64.
+func TestAppendBulkIntegers() {
+	b := []byte{}
+	AppendBulkInt(mut b, 0)
+	AppendBulkInt(mut b, -10)
+	AppendBulkInt(mut b, 100)
+	AppendBulkInt(mut b, -9223372036854775808)
+	AppendBulkUint(mut b, 18446744073709551615)
+
+	expect.EqualText(b.Text(), "$1\r\n0\r\n$3\r\n-10\r\n$3\r\n100\r\n$20\r\n-9223372036854775808\r\n$20\r\n18446744073709551615\r\n")
+}

@@ -1,0 +1,288 @@
+// Copyright (c) 2026 Arsene Gandote
+// Use of this source code is governed by the MIT License
+// that can be found in the LICENSE file.
+
+package larder
+
+import (
+	"iter"
+	"strconv"
+)
+
+// What a value's length or count is when it stands for no value: the
+// null bulk string, $-1, and the null array, *-1.
+const nullLength = -1
+
+// What a protocol error says of a byte that begins no value, and of an
+// integer reply that is no integer.
+const expectedTypeText = "expected a value's type, got '"
+const invalidIntegerText = "invalid integer"
+
+// A Value is one RESP value, read in place by ReadNextValue: a simple
+// string, an error, an integer, a bulk string or an array, its bytes
+// lent from the packet it was read from. A client reads a server's
+// replies this way, and a proxy the values it passes on.
+struct Value {
+	packet    ref []byte
+	kind      Type
+	start     int
+	end       int
+	dataStart int
+	dataEnd   int
+	count     int
+	null      bool
+}
+
+// A Type is the type of a value, as RESP's first byte gives it.
+enum Type impl Copy, Eq {
+	SimpleStringType
+	ErrorType
+	IntegerType
+	BulkStringType
+	ArrayType
+}
+
+// A ValueIter walks the elements of an array value.
+struct ValueIter impl iter.Iterator<Value> {
+	packet ref []byte
+	at     int
+	left   int
+}
+
+// A header is what a value's first line says: its type, where its data
+// lies, where it ends when it is no array, how many elements it has
+// when it is one, and whether it is null.
+struct header impl Copy {
+	kind      Type
+	dataStart int
+	dataEnd   int
+	next      int
+	count     int
+	null      bool
+}
+
+// ReadNextValue reads the value at the start of packet, an array's
+// elements included, however deep. It returns None when the packet
+// stops before the value's end, so that a reader waits for more, and a
+// Failure of Kind Protocol when the packet does not start with a
+// value. Nothing is copied: the value lends its bytes from packet, and
+// Raw's length is how many of them it took.
+//
+//	value := larder.ReadNextValue(reply)? ?? return // wait for more
+//	reply = reply[len(value.Raw()):]
+func ReadNextValue(packet ref []byte) Result<Value?, Failure> {
+	return readValueAt(packet, 0)
+}
+
+// Type returns the value's type.
+func (v ref Value) Type() Type { return v.kind }
+
+// Raw returns the value's bytes as they were read, its elements'
+// included.
+func (v ref Value) Raw() ref []byte {
+	return ref v.packet[v.start:v.end]
+}
+
+// Bytes returns the value's data: a simple string's or an error's text,
+// an integer's digits, a bulk string's bytes, and an array's elements,
+// as they were read.
+func (v ref Value) Bytes() ref []byte {
+	return ref v.packet[v.dataStart:v.dataEnd]
+}
+
+// Text returns the value's data as text, as Bytes returns it.
+func (v ref Value) Text() ref string {
+	return v.packet[v.dataStart:v.dataEnd].Text()
+}
+
+// IsNull reports whether the value is the null bulk string or the null
+// array, which stand for no value.
+func (v ref Value) IsNull() bool { return v.null }
+
+// Len returns the number of an array's elements, and 0 for any other
+// value.
+func (v ref Value) Len() int { return v.count }
+
+// Int returns the value's data read as a decimal integer, an integer
+// reply's or a bulk string's that holds one, or None when it holds no
+// integer.
+func (v ref Value) Int() i64? {
+	return match strconv.ParseInt(v.Text(), decimal) {
+		Ok(n) => Some(i64(n)),
+		Err(_) => None,
+	}
+}
+
+// Float returns the value's data read as a number, or None when it
+// holds none.
+func (v ref Value) Float() f64? {
+	return match strconv.ParseFloat(v.Text()) {
+		Ok(f) => Some(f),
+		Err(_) => None,
+	}
+}
+
+// Elements walks an array's elements in order, each a Value lent from
+// the same packet; for any other value it walks none.
+func (v ref Value) Elements() ValueIter {
+	return ValueIter{packet: v.packet, at: v.dataStart, left: v.count}
+}
+
+// Get returns the value after the first element equal to key in an
+// array of keys and values, as a map is written, or None when no key
+// is.
+//
+//	name := reply.Get("name") ?? return
+func (v ref Value) Get(key ref string) Value? {
+	elements := v.Elements()
+
+	for {
+		k := elements.Next() ?? return None
+		value := elements.Next() ?? return None
+
+		if k.Bytes().Equal(key.Bytes()) {
+			return Some(value)
+		}
+	}
+}
+
+// Next gives the next element, or None after the last.
+func (it mut ValueIter) Next() Value? {
+	if it.left <= 0 {
+		return None
+	}
+
+	element := match readValueAt(it.packet, it.at) {
+		Ok(found) => found ?? return None,
+		Err(_) => return None, // read whole already, as the array was
+	}
+
+	it.at = element.end
+	it.left--
+
+	return Some(element)
+}
+
+// readValueAt reads the value at packet[at:], its elements with it: one
+// count of the elements still to read stands for every array open, so
+// that no array's depth makes the reading recurse.
+func readValueAt(packet ref []byte, at int) Result<Value?, Failure> {
+	top := readHeader(packet, at)? ?? return Ok(None)
+
+	if top.kind != ArrayType {
+		return Ok(Some(valueOf(packet, at, top.next, top)))
+	}
+
+	pos := top.next
+	left := top.count
+
+	for left > 0 {
+		element := readHeader(packet, pos)? ?? return Ok(None)
+		pos = element.next
+		left--
+
+		if element.kind == ArrayType {
+			left += element.count
+		}
+	}
+
+	return Ok(Some(Value{packet: packet, kind: ArrayType, start: at, end: pos, dataStart: top.next, dataEnd: pos, count: top.count, null: top.null}))
+}
+
+// readHeader reads the first line of the value at packet[at:], and a
+// bulk string's bytes after it, or None when they have not all come.
+func readHeader(packet ref []byte, at int) Result<header?, Failure> {
+	if at >= len(packet) {
+		return Ok(None)
+	}
+
+	mark := packet[at]
+	lineFeedAt := findLineFeed(packet, at+1) ?? {
+		if len(packet)-at > maxLineLength {
+			return Err(protocolError(tooBigInlineText))
+		}
+
+		return Ok(None)
+	}
+
+	if lineFeedAt == at+1 || packet[lineFeedAt-1] != carriageReturn {
+		return Err(protocolError(invalidMessageText))
+	}
+
+	text := packet[at+1 : lineFeedAt-1]
+	dataStart := at + 1
+	dataEnd := lineFeedAt - 1
+	next := lineFeedAt + 1
+
+	return match {
+		mark == simpleStringMark => Ok(Some(lineHeader(SimpleStringType, dataStart, dataEnd, next))),
+		mark == errorMark => Ok(Some(lineHeader(ErrorType, dataStart, dataEnd, next))),
+		mark == integerMark => {
+			if strconv.ParseInt(text.Text(), decimal).IsErr() {
+				return Err(protocolError(invalidIntegerText))
+			}
+
+			Ok(Some(lineHeader(IntegerType, dataStart, dataEnd, next)))
+		},
+		mark == bulkStringMark => readBulkHeader(packet, text, next),
+		mark == arrayMark => {
+			count := readDecimal(text) ?? return Err(protocolError(invalidMultibulkLengthText))
+
+			if count < nullLength || count > maxArrayLength {
+				return Err(protocolError(invalidMultibulkLengthText))
+			}
+
+			Ok(Some(header{kind: ArrayType, dataStart: next, dataEnd: next, next: next, count: max(count, 0), null: count == nullLength}))
+		},
+		_ => Err(expectedTypeError(mark)),
+	}
+}
+
+// readBulkHeader reads a bulk string whose length line reads text, its
+// bytes starting at start, or None when they have not all come.
+func readBulkHeader(packet ref []byte, text ref []byte, start int) Result<header?, Failure> {
+	size := readDecimal(text) ?? return Err(protocolError(invalidBulkLengthText))
+
+	if size == nullLength {
+		return Ok(Some(header{kind: BulkStringType, dataStart: start, dataEnd: start, next: start, count: 0, null: true}))
+	}
+
+	if size < 0 || size > maxBulkLength {
+		return Err(protocolError(invalidBulkLengthText))
+	}
+
+	end := start + size
+
+	if end+len(lineEnd) > len(packet) {
+		return Ok(None)
+	}
+
+	if packet[end] != carriageReturn || packet[end+1] != lineFeed {
+		return Err(protocolError(invalidBulkLengthText))
+	}
+
+	return Ok(Some(header{kind: BulkStringType, dataStart: start, dataEnd: end, next: end + len(lineEnd), count: 0, null: false}))
+}
+
+// lineHeader returns the header of a value that is one line: a simple
+// string, an error or an integer.
+func lineHeader(kind Type, dataStart int, dataEnd int, next int) header {
+	return header{kind: kind, dataStart: dataStart, dataEnd: dataEnd, next: next, count: 0, null: false}
+}
+
+// valueOf returns the value a header read, which is no array, lent from
+// packet between start and end.
+func valueOf(packet ref []byte, start int, end int, h header) Value {
+	return Value{packet: packet, kind: h.kind, start: start, end: end, dataStart: h.dataStart, dataEnd: h.dataEnd, count: 0, null: h.null}
+}
+
+// expectedTypeError returns the error of a value that starts with no
+// type's byte, naming the byte.
+func expectedTypeError(got byte) Failure {
+	text := []byte{}
+	text.Extend(expectedTypeText.Bytes())
+	text.Push(got)
+	text.Extend(quoteText.Bytes())
+
+	return protocolError(text.Text())
+}

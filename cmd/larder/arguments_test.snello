@@ -1,0 +1,33 @@
+// Copyright (c) 2026 Arsene Gandote
+// Use of this source code is governed by the MIT License
+// that can be found in the LICENSE file.
+
+package main
+
+import (
+	"expect"
+	"time"
+)
+
+// millisOf holds a duration between zero and the longest one, so that a
+// very negative time is past and never wraps, and secondsToMillis
+// refuses seconds whose milliseconds do not fit.
+func TestDurations() {
+	expect.True(millisOf(1500) == 1500*time.Millisecond)
+	expect.True(millisOf(mostMillis+1) == millisOf(mostMillis))
+	expect.True(millisOf(-1) == 0)
+	expect.True(millisOf(leastInteger) == 0)
+
+	expect.Equal(ref expect.IsSome(secondsToMillis(3)), ref i64(3000))
+	expect.Equal(ref expect.IsSome(secondsToMillis(-3)), ref i64(-3000))
+	expect.True(secondsToMillis(mostSeconds + 1).IsNone())
+	expect.True(secondsToMillis(-mostSeconds - 1).IsNone())
+}
+
+// An expiry fits when its time from now is one a 64-bit count of
+// milliseconds since 1970 holds.
+func TestFitsAfterNow() {
+	expect.True(fitsAfterNow(1000))
+	expect.True(fitsAfterNow(leastInteger))
+	expect.False(fitsAfterNow(largestInteger))
+}

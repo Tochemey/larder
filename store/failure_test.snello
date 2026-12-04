@@ -1,0 +1,15 @@
+// Copyright (c) 2026 Arsene Gandote
+// Use of this source code is governed by the MIT License
+// that can be found in the LICENSE file.
+
+package store
+
+import "expect"
+
+// Each failure's error is Redis's reply, word for word.
+func TestFailureError() {
+	expect.EqualText(WrongKind.Error(), "WRONGTYPE Operation against a key holding the wrong kind of value")
+	expect.EqualText(NotInteger.Error(), "ERR value is not an integer or out of range")
+	expect.EqualText(Overflow.Error(), "ERR increment or decrement would overflow")
+	expect.EqualText(TooLarge.Error(), "ERR string exceeds maximum allowed size (proto-max-bulk-len)")
+}

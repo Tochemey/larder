@@ -1,0 +1,124 @@
+// Copyright (c) 2026 Arsene Gandote
+// Use of this source code is governed by the MIT License
+// that can be found in the LICENSE file.
+
+package main
+
+import (
+	"larder"
+	"store"
+)
+
+// The replies and errors of the connection's commands, Redis's words.
+const pong = "PONG"
+const ok = "OK"
+const databaseRangeText = "ERR DB index is out of range"
+const indexRangeText = "ERR value is out of range, value must between -2147483648 and 2147483647"
+const clientNameText = "ERR Client names cannot contain spaces, newlines or special characters."
+
+// The range of a database's index, a 32-bit integer's, as Redis reads
+// one.
+const leastIndex i64 = -2147483648
+const largestIndex i64 = 2147483647
+
+// The bytes a client's name may hold, printable ASCII past the space.
+const firstNameByte byte = '!'
+const lastNameByte byte = '~'
+
+// The arguments each subcommand of CLIENT takes, its command's name and
+// its own among them.
+const setNameArguments = 3
+const getNameArguments = 2
+const setInfoArguments = 4
+
+// ping answers PONG, or its argument when it has one.
+func ping(s ref server, conn mut larder.Conn<client>, cmd ref larder.Command) {
+	match cmd.Len() {
+		1 => conn.WriteString(pong),
+		2 => conn.WriteBulk(argument(cmd, 1)),
+		_ => writeArity(mut conn, "ping"),
+	}
+}
+
+// echo answers its argument.
+func echo(s ref server, conn mut larder.Conn<client>, cmd ref larder.Command) {
+	conn.WriteBulk(argument(cmd, 1))
+}
+
+// quit answers OK and ends the connection.
+func quit(s ref server, conn mut larder.Conn<client>, cmd ref larder.Command) {
+	conn.WriteString(ok)
+	conn.Close()
+}
+
+// selectDatabase takes database 0, the one there is; any other index a
+// 32-bit integer holds is out of range, as Redis answers it.
+func selectDatabase(s ref server, conn mut larder.Conn<client>, cmd ref larder.Command) {
+	index := store.ParseInteger(argument(cmd, 1)) ?? {
+		writeFailure(mut conn, store.NotInteger)
+		return
+	}
+
+	match {
+		index < leastIndex || index > largestIndex => conn.WriteError(indexRangeText),
+		index == 0 => conn.WriteString(ok),
+		_ => conn.WriteError(databaseRangeText),
+	}
+}
+
+// clientCommand serves CLIENT SETNAME, GETNAME and SETINFO, which a
+// client library sends as it connects.
+func clientCommand(s ref server, conn mut larder.Conn<client>, cmd ref larder.Command) {
+	match {
+		cmd.ArgIs(1, "setname") => {
+			match cmd.Len() == setNameArguments {
+				true => setName(mut conn, argument(cmd, 2)),
+				false => writeArity(mut conn, "client|setname"),
+			}
+		},
+		cmd.ArgIs(1, "getname") => {
+			match cmd.Len() == getNameArguments {
+				true => getName(mut conn),
+				false => writeArity(mut conn, "client|getname"),
+			}
+		},
+		cmd.ArgIs(1, "setinfo") => {
+			match cmd.Len() == setInfoArguments {
+				true => conn.WriteString(ok),
+				false => writeArity(mut conn, "client|setinfo"),
+			}
+		},
+		_ => writeUnknownSubcommand(mut conn, cmd, "CLIENT"),
+	}
+}
+
+// setName names the connection, as CLIENT SETNAME does; an empty name
+// takes the name away.
+func setName(conn mut larder.Conn<client>, name ref []byte) {
+	for _, b := range name {
+		if b < firstNameByte || b > lastNameByte {
+			conn.WriteError(clientNameText)
+			return
+		}
+	}
+
+	conn.SetContext(client{name: name.Text().Clone()})
+	conn.WriteString(ok)
+}
+
+// getName answers the connection's name, or the null reply when it has
+// none.
+func getName(conn mut larder.Conn<client>) {
+	name := match conn.Context() {
+		Some(found) => found.name.Clone(),
+		None => {
+			conn.WriteNull()
+			return
+		},
+	}
+
+	match name.Len() {
+		0 => conn.WriteNull(),
+		_ => conn.WriteBulkString(ref name),
+	}
+}

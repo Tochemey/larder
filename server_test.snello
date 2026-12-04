@@ -1,0 +1,245 @@
+// Copyright (c) 2026 Arsene Gandote
+// Use of this source code is governed by the MIT License
+// that can be found in the LICENSE file.
+
+package larder
+
+import (
+	"expect"
+	"io"
+	"net"
+	"strconv"
+	"sync"
+	"time"
+)
+
+// The host the tests' servers listen on, with a port the system picks,
+// and how long a test waits for what a server does in a task of its
+// own.
+const testAddress = "127.0.0.1:0"
+const testHost = "127.0.0.1"
+const settleTime = 20 * time.Millisecond
+
+// How short the idle time of the idle test's server is, and how long a
+// client waits for a reply before its test fails rather than hangs.
+const shortIdle = 50 * time.Millisecond
+const replyWait = 5 * time.Second
+
+// A probe is the tests' handler: it answers a few commands, counts the
+// commands of each connection in its context, and logs what its hooks
+// are told.
+struct probe impl Handler<int> {
+	log sync.Arc<sync.Mutex<[]string>>
+}
+
+func (p ref probe) ServeRESP(conn mut Conn<int>, cmd ref Command) {
+	count := (conn.Context() ?? ref 0) + 1
+	conn.SetContext(count)
+
+	match {
+		cmd.Is("ping") => conn.WriteString("PONG"),
+		cmd.Is("echo") => conn.WriteBulk(cmd.Arg(1) ?? ref []byte{}),
+		cmd.Is("count") => conn.WriteInt(count),
+		cmd.Is("quit") => {
+			conn.WriteString("OK")
+			conn.Close()
+		},
+		cmd.Is("batch") => {
+			taken := 0
+
+			for _ := range cmd.Pipeline() {
+				taken++
+			}
+
+			conn.WriteInt(taken)
+			conn.SkipPipeline()
+		},
+		cmd.Is("detach") => conn.Detach(),
+		_ => conn.WriteError("ERR unknown"),
+	}
+}
+
+func (p ref probe) Closed(conn mut Conn<int>, reason Failure?) {
+	text := match reason {
+		Some(f) => f.Error(),
+		None => "ended",
+	}
+
+	p.record(ref ("closed: " + text))
+}
+
+func (p ref probe) Detached(conn DetachedConn<int>) {
+	conn.WriteString("detached")
+	_ = conn.Flush()
+
+	name := match conn.ReadCommand() {
+		Ok(cmd) => cmd.Name().Clone(), // a command lends the connection, so its name is copied before the reply is written
+		Err(_) => []byte{},
+	}
+
+	conn.WriteBulk(ref name)
+
+	_ = conn.Close()
+}
+
+// record adds a line to the probe's log.
+func (p ref probe) record(line ref string) {
+	guard := p.log.Get().Lock()
+	guard.Get().Push(line.Clone())
+}
+
+// A server answers a pipeline in one write, keeps each connection's
+// context, ends a connection on QUIT, and tells the handler.
+func TestServe() {
+	server, log := startServer()
+	client := dialServer(ref server)
+
+	send(mut client, "PING\r\n*2\r\n$4\r\nECHO\r\n$2\r\nhi\r\nCOUNT\r\n")
+	expect.EqualSlice(ref readReplies(mut client, 3), ref []string{"+PONG\r\n", "$2\r\nhi\r\n", ":3\r\n"})
+
+	send(mut client, "QUIT\r\nPING\r\n")
+	expect.EqualSlice(ref readReplies(mut client, 1), ref []string{"+OK\r\n"})
+	expect.True(isClosed(mut client))
+
+	time.Sleep(settleTime)
+	expect.ContainsElem(ref lines(ref log), "closed: ended")
+	_ = expect.IsOk(server.Close())
+}
+
+// Bytes that are no command are told to the client as a protocol error
+// after the commands before them are answered, and end the connection.
+func TestServeProtocolError() {
+	server, log := startServer()
+	client := dialServer(ref server)
+
+	send(mut client, "PING\r\n*0\r\n")
+	expect.EqualSlice(ref readReplies(mut client, 2), ref []string{"+PONG\r\n", "-ERR Protocol error: invalid multibulk length\r\n"})
+	expect.True(isClosed(mut client))
+
+	time.Sleep(settleTime)
+	expect.ContainsElem(ref lines(ref log), "closed: Protocol error: invalid multibulk length")
+	_ = expect.IsOk(server.Close())
+}
+
+// A handler takes the rest of a pipeline and tells the server not to run
+// it: the two commands after BATCH are counted and not run, so COUNT,
+// sent after, is the connection's second command run.
+func TestServePipeline() {
+	server, _ := startServer()
+	client := dialServer(ref server)
+
+	send(mut client, "BATCH\r\nPING\r\nPING\r\n")
+	expect.EqualSlice(ref readReplies(mut client, 1), ref []string{":2\r\n"})
+
+	send(mut client, "COUNT\r\n")
+	expect.EqualSlice(ref readReplies(mut client, 1), ref []string{":2\r\n"})
+	_ = expect.IsOk(server.Close())
+}
+
+// A connection that sends nothing for the idle time is closed, and its
+// handler told of the timeout.
+func TestServeIdle() {
+	server, log := startServer()
+	server.SetIdleClose(shortIdle)
+	client := dialServer(ref server)
+
+	expect.True(isClosed(mut client))
+	time.Sleep(settleTime)
+	expect.Len(ref lines(ref log), 1)
+	_ = expect.IsOk(server.Close())
+}
+
+// Close stops a server that serves and ends its connections; a server
+// that does not serve cannot be closed.
+func TestServerClose() {
+	server, _ := startServer()
+	client := dialServer(ref server)
+
+	_ = expect.IsOk(server.Close())
+	expect.True(isClosed(mut client))
+	time.Sleep(settleTime)
+
+	expect.True(expect.IsErr(server.Close()).Kind() == NotServing)
+}
+
+// serveProbe serves a probe's server until it is closed.
+func serveProbe(server Server<probe, int>) {
+	_ = server.ListenAndServe()
+}
+
+// startServer starts a probe's server in a task of its own, and returns
+// it once it listens, with the probe's log.
+func startServer() (Server<probe, int>, sync.Arc<sync.Mutex<[]string>>) {
+	log := sync.NewArc(sync.NewMutex([]string{}))
+	server := NewServer<probe, int>(testAddress, probe{log: log.Clone()})
+
+	spawn serveProbe(server.Clone())
+	waitListening(ref server)
+
+	return (server, log)
+}
+
+// waitListening waits until a server listens.
+func waitListening<H: Handler<C>, C>(server ref Server<H, C>) {
+	for server.Addr().IsNone() {
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// dialServer connects to a server that listens.
+func dialServer<H: Handler<C>, C>(server ref Server<H, C>) net.Conn {
+	addr := expect.IsSome(server.Addr())
+	_, port := expect.IsOk(net.SplitHostPort(ref addr))
+
+	client := expect.IsOk(net.Dial(testHost, expect.IsOk(strconv.Atoi(port))))
+	_ = expect.IsOk(client.SetDeadline(time.Now().Add(replyWait)))
+
+	return client
+}
+
+// send writes text to the server.
+func send(client mut net.Conn, text ref string) {
+	_ = expect.IsOk(client.WriteString(text))
+}
+
+// readReplies reads count replies, each as it was written.
+func readReplies(client mut net.Conn, count int) []string {
+	got := []byte{}
+	buf := make([]byte, readBufferStart)
+
+	for {
+		replies := []string{}
+		at := 0
+
+		for len(replies) < count {
+			value := expect.IsOk(ReadNextValue(ref got[at:])) ?? break
+			replies.Push(value.Raw().Text().Clone())
+			at += len(value.Raw())
+		}
+
+		if len(replies) == count {
+			return replies
+		}
+
+		n := expect.IsOk(client.Read(mut buf))
+		expect.True(n > 0)
+		got.Extend(buf[0:n])
+	}
+}
+
+// isClosed reports whether the server ended the connection: its next
+// read reads nothing, or fails.
+func isClosed(client mut net.Conn) bool {
+	buf := make([]byte, 1)
+
+	return match client.Read(mut buf) {
+		Ok(n) => n == 0,
+		Err(e) => e.Kind() == io.Reset,
+	}
+}
+
+// lines returns a copy of what the probe logged.
+func lines(log ref sync.Arc<sync.Mutex<[]string>>) []string {
+	guard := log.Get().Lock()
+	return guard.Get().Clone()
+}

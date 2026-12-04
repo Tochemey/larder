@@ -1,0 +1,119 @@
+// Copyright (c) 2026 Arsene Gandote
+// Use of this source code is governed by the MIT License
+// that can be found in the LICENSE file.
+
+package larder
+
+// The longest command name a ServeMux takes: a name is looked up by its
+// lower case written into a buffer of this size, so that a command is
+// dispatched with nothing allocated.
+const maxCommandName = 64
+
+// What a client is told of a command no handler is registered for, in
+// Redis's words: the name and the first arguments, each cut so that
+// neither part passes maxEchoed bytes.
+const unknownCommandText = "ERR unknown command '"
+const argumentsText = "', with args beginning with: "
+const quote byte = '\''
+const maxEchoed = 128
+
+// What a ServeMux refuses to register.
+const invalidCommandText = "invalid command name: empty, or longer than 64 bytes"
+const repeatedCommandText = "multiple registrations for "
+
+// A ServeMux is a Handler that serves each command by the handler
+// registered for its name, names compared without case, as Redis
+// compares them. A command no handler is registered for is answered as
+// Redis answers it, WriteUnknownCommand.
+//
+//	mux := larder.NewServeMux<()>()
+//	mux.HandleFunc("ping", ping)?
+//	larder.ListenAndServe(":6380", mux)?
+struct ServeMux<C> impl Handler<C> {
+	handlers map[string]Handler<C>
+}
+
+// A HandlerFunc is a function that serves commands, as a Handler with
+// no state does.
+struct HandlerFunc<C> impl Handler<C> {
+	serve func(conn mut Conn<C>, cmd ref Command)
+}
+
+// NewServeMux returns a ServeMux with no handler registered.
+func NewServeMux<C>() ServeMux<C> {
+	return ServeMux<C>{handlers: map[string]Handler<C>{}}
+}
+
+// Handle registers handler for the command name, matched without case.
+// It fails with a Failure of Kind Registration for an empty name, one
+// longer than 64 bytes, and a name registered already.
+func (m mut ServeMux<C>) Handle(name ref string, handler Handler<C>) Result<(), Failure> {
+	if name.Len() == 0 || name.Len() > maxCommandName {
+		return Err(failureOf(Registration, invalidCommandText))
+	}
+
+	lowered := name.ToLower()
+
+	if m.handlers.Contains(ref lowered) {
+		return Err(failureOf(Registration, ref (repeatedCommandText + lowered)))
+	}
+
+	m.handlers[lowered] = handler
+	return Ok(())
+}
+
+// HandleFunc registers the function serve for the command name, as
+// Handle registers a handler.
+func (m mut ServeMux<C>) HandleFunc(name ref string, serve func(conn mut Conn<C>, cmd ref Command)) Result<(), Failure> {
+	return m.Handle(name, HandlerFunc<C>{serve: serve})
+}
+
+// ServeRESP serves cmd by the handler registered for its name.
+func (m ref ServeMux<C>) ServeRESP(conn mut Conn<C>, cmd ref Command) {
+	name := cmd.Name()
+	lowered := [maxCommandName]byte{}
+
+	if len(name) <= maxCommandName {
+		for i, b := range name {
+			lowered[i] = lowerASCII(b)
+		}
+
+		if handler := m.handlers.Get(lowered[0:len(name)].Text()) {
+			handler.ServeRESP(mut conn, cmd)
+			return
+		}
+	}
+
+	conn.WriteUnknownCommand(cmd)
+}
+
+// ServeRESP serves cmd by calling the function.
+func (f ref HandlerFunc<C>) ServeRESP(conn mut Conn<C>, cmd ref Command) {
+	f.serve(mut conn, cmd)
+}
+
+// appendUnknownCommand writes the message Redis answers a command it
+// does not have: "ERR unknown command 'FOO', with args beginning with:
+// 'a' 'b' ", the name as it was sent cut at maxEchoed bytes, and each
+// argument quoted and followed by a space while the arguments written
+// are under maxEchoed bytes, the last cut to fit them.
+func appendUnknownCommand(message mut []byte, cmd ref Command) {
+	name := cmd.Name()
+
+	message.Extend(unknownCommandText.Bytes())
+	message.Extend(name[0:min(len(name), maxEchoed)])
+	message.Extend(argumentsText.Bytes())
+
+	written := 0
+
+	for i := 1; i < cmd.Len() && written < maxEchoed; i++ {
+		arg := cmd.Arg(i) ?? break
+		taken := min(len(arg), maxEchoed-written)
+
+		message.Push(quote)
+		message.Extend(arg[0:taken])
+		message.Push(quote)
+		message.Push(space)
+		written += taken + 3
+	}
+}

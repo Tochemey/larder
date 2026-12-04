@@ -1,0 +1,160 @@
+// Copyright (c) 2026 Arsene Gandote
+// Use of this source code is governed by the MIT License
+// that can be found in the LICENSE file.
+
+package larder
+
+// The bytes a pattern gives a meaning: any run of bytes, any one byte,
+// a class's start, end and negation, a range in a class, and the byte
+// that makes the next one plain.
+const anyRun byte = '*'
+const anyByte byte = '?'
+const classStart byte = '['
+const classEnd byte = ']'
+const classNot byte = '^'
+const classRange byte = '-'
+const escapeByte byte = '\\'
+
+// The deepest a match goes into a pattern's stars, as Redis bounds it
+// against patterns written to make a match slow: a match that would go
+// past it fails.
+const maxStarDepth = 1000
+
+// MatchPattern reports whether subject matches pattern, a glob as Redis
+// matches channels and keys, with case: * any run of bytes, ? any one
+// byte, [abc] one of the bytes in it, [^abc] one byte not in it, [a-z]
+// a byte in a range, a range written backwards read forwards, and \
+// making the byte after it plain; a class left open takes the rest of
+// the pattern. An empty subject matches only an empty pattern, as in
+// Redis. The match is a loop that goes back only to its last star, so
+// it takes time the product of the two lengths at most and never
+// recurses.
+//
+//	larder.MatchPattern("news.*".Bytes(), "news.sport".Bytes()) // true
+func MatchPattern(pattern ref []byte, subject ref []byte) bool {
+	if len(subject) == 0 {
+		return len(pattern) == 0
+	}
+
+	p := 0
+	s := 0
+	depth := 0
+	afterStar := -1 // where the pattern goes on after the last star, -1 before any
+	starDepth := 0  // the depth of the last star
+	retryAt := 0    // where in subject the last star tries the rest next
+
+	for {
+		matched := true
+
+		for p < len(pattern) && s < len(subject) {
+			if pattern[p] == anyRun {
+				for p+1 < len(pattern) && pattern[p+1] == anyRun {
+					p++
+				}
+
+				if p == len(pattern)-1 {
+					return true
+				}
+
+				depth++
+
+				if depth > maxStarDepth {
+					return false
+				}
+
+				afterStar = p + 1
+				starDepth = depth
+				retryAt = s + 1
+				p = afterStar
+				continue
+			}
+
+			next := matchElement(pattern, p, subject[s]) ?? {
+				matched = false
+				break
+			}
+
+			p = next + 1
+			s++
+
+			if s == len(subject) {
+				for p < len(pattern) && pattern[p] == anyRun {
+					p++
+				}
+			}
+		}
+
+		if matched && p == len(pattern) && s == len(subject) {
+			return true
+		}
+
+		if afterStar < 0 || retryAt >= len(subject) {
+			return false
+		}
+
+		p = afterStar
+		s = retryAt
+		depth = starDepth
+		retryAt++
+	}
+}
+
+// matchElement matches b against the element of pattern at p, which is
+// no star: a byte, ?, an escaped byte or a class. It returns where the
+// element's last byte is, or None when b does not match it.
+func matchElement(pattern ref []byte, p int, b byte) int? {
+	element := pattern[p]
+
+	return match {
+		element == anyByte => Some(p),
+		element == classStart => matchClass(pattern, p+1, b),
+		element == escapeByte => {
+			plain := if p+1 < len(pattern) { p + 1 } else { p }
+			return if pattern[plain] == b { Some(plain) } else { None }
+		},
+		_ => if element == b { Some(p) } else { None },
+	}
+}
+
+// matchClass matches b against the class whose bytes start at p, after
+// its [. It returns where the class's last byte is, its ], or the
+// pattern's last byte for a class left open, or None when b is not in
+// it. A range compares bytes as the numbers 0 to 255.
+func matchClass(pattern ref []byte, p int, b byte) int? {
+	at := p
+	negated := at < len(pattern) && pattern[at] == classNot
+
+	if negated {
+		at++
+	}
+
+	found := false
+
+	for {
+		if at >= len(pattern) {
+			at = len(pattern) - 1 // left open: the class ends with the pattern
+			break
+		}
+
+		left := len(pattern) - at
+
+		match {
+			pattern[at] == escapeByte && left >= 2 => {
+				at++
+				found = found || pattern[at] == b
+			},
+			pattern[at] == classEnd => break,
+			left >= 3 && pattern[at+1] == classRange => {
+				low := min(pattern[at], pattern[at+2])
+				high := max(pattern[at], pattern[at+2])
+				found = found || low <= b && b <= high
+				at += 2
+			},
+			_ => found = found || pattern[at] == b,
+		}
+
+		at++
+	}
+
+	return if found != negated { Some(at) } else { None }
+}

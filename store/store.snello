@@ -18,7 +18,7 @@
 package store
 
 import (
-	"hash/fnv"
+	"hash/maphash"
 	"sync"
 	"time"
 )
@@ -40,6 +40,7 @@ const lastDeadline i64 = 9223372036854775807
 struct Store impl Clone {
 	shards sync.Arc<[]sync.RwLock<shard>>
 	mask   u64
+	seed   maphash.Seed                   // the key of every key's hash, drawn when the Store is made
 	clock  clock
 }
 
@@ -53,18 +54,19 @@ func New(shards int) Store {
 		count *= 2
 	}
 
+	seed := maphash.MakeSeed()
 	list := []sync.RwLock<shard>{}
 
 	for i := 0; i < count; i++ {
-		list.Push(sync.NewRwLock(newShard()))
+		list.Push(sync.NewRwLock(newShard(seed)))
 	}
 
-	return Store{shards: sync.NewArc(list), mask: u64(count - 1), clock: clock{start: time.Now()}}
+	return Store{shards: sync.NewArc(list), mask: u64(count - 1), seed: seed, clock: clock{start: time.Now()}}
 }
 
 // Clone returns another handle on the same keyspace.
 func (s ref Store) Clone() Store {
-	return Store{shards: s.shards.Clone(), mask: s.mask, clock: s.clock}
+	return Store{shards: s.shards.Clone(), mask: s.mask, seed: s.seed, clock: s.clock}
 }
 
 // Size returns the number of keys, those past their expiry and not yet
@@ -74,7 +76,7 @@ func (s ref Store) Size() int {
 
 	for _, shard := range s.shards.Get() {
 		guard := shard.Read()
-		total += len(guard.Get().keys)
+		total += guard.Get().table.keys.count
 	}
 
 	return total
@@ -84,7 +86,7 @@ func (s ref Store) Size() int {
 func (s ref Store) Clear() {
 	for _, shard := range s.shards.Get() {
 		guard := shard.Write()
-		*guard.Get() = newShard()
+		*guard.Get() = newShard(s.seed)
 	}
 }
 
@@ -103,10 +105,12 @@ func (s ref Store) Sweep() int {
 	return removed
 }
 
-// shardOf returns the shard that holds key.
-func (s ref Store) shardOf(key ref []byte) ref sync.RwLock<shard> {
-	index := fnv.Sum64(key) & s.mask
-	return ref s.shards.Get()[int(index)]
+// locate returns the shard that holds key and the key's hash, which
+// the shard's table files it under: the hash's low bits choose the
+// shard, so a key is hashed once.
+func (s ref Store) locate(key ref []byte) (ref sync.RwLock<shard>, u64) {
+	hash := maphash.Bytes(s.seed, key)
+	return (ref s.shards.Get()[int(hash&s.mask)], hash)
 }
 
 // A clock reads the time as milliseconds since the Store was made, on

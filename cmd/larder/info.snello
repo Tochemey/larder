@@ -39,6 +39,13 @@ func info(s ref server, conn mut larder.Conn<client>, cmd ref larder.Command) {
 	writeField(mut text, "uptime_in_seconds", ref strconv.Itoa(int(time.Since(s.started).Seconds())))
 	text.Extend(lineEnd.Bytes())
 
+	text.Extend("# Stats".Bytes())
+	text.Extend(lineEnd.Bytes())
+	writeField(mut text, "pubsub_channels", ref strconv.Itoa(s.pubsub.NumChannels()))
+	writeField(mut text, "pubsub_patterns", ref strconv.Itoa(s.pubsub.NumPat()))
+	writeField(mut text, "pubsubshard_channels", ref strconv.Itoa(s.pubsub.NumShardChannels()))
+	text.Extend(lineEnd.Bytes())
+
 	text.Extend("# Keyspace".Bytes())
 	text.Extend(lineEnd.Bytes())
 	keyCount := s.keys.Size()
@@ -51,18 +58,9 @@ func info(s ref server, conn mut larder.Conn<client>, cmd ref larder.Command) {
 }
 
 // config serves CONFIG GET, which client libraries and redis-benchmark
-// send to learn how the server keeps its data.
+// send to learn how the server keeps its data; the server has checked
+// the subcommand and its arity.
 func config(s ref server, conn mut larder.Conn<client>, cmd ref larder.Command) {
-	if !cmd.ArgIs(1, "get") {
-		writeUnknownSubcommand(mut conn, cmd, "CONFIG")
-		return
-	}
-
-	if cmd.Len() < 3 {
-		writeArity(mut conn, "config|get")
-		return
-	}
-
 	parameters := configParameters()
 	matched := []int{}
 
@@ -104,8 +102,7 @@ func commandCommand(s ref server, conn mut larder.Conn<client>, cmd ref larder.C
 
 	match {
 		cmd.ArgIs(1, "count") => conn.WriteInt(len(s.commands)),
-		cmd.ArgIs(1, "docs") => conn.WriteArray(0),
-		_ => writeUnknownSubcommand(mut conn, cmd, "COMMAND"),
+		_ => conn.WriteArray(0), // DOCS
 	}
 }
 

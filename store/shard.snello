@@ -4,6 +4,8 @@
 
 package store
 
+import "hash/maphash"
+
 // How many keys with an expiry a sweep looks at in a shard at a time,
 // the share of them past their expiry above which it looks at more at
 // once, as a fraction, and the most rounds it takes in a shard, so that
@@ -12,84 +14,187 @@ const sweepSample = 20
 const sweepAgainAbove = 4
 const sweepRounds = 16
 
-// How much larger than a new value a value's buffer may be and still
-// be written over in place, so that a key that once held a large value
-// does not keep its memory.
-const reuseSlack = 64
-
-// A shard holds some of the keys: every key with its entry, and those
-// with an expiry once more, for the sweep to walk.
+// A shard holds some of the keys: the table of every key, the deadlines
+// of those that have one, which the sweep walks, and the sorted sets of
+// those that hold one.
 struct shard {
-	keys     map[string]entry
-	expiring map[string]()
-	cursor   int
-	past     []string
+	table     table
+	deadlines map[string]i64
+	sets      map[string]*SortedSet
+	cursor    int
+	past      []string
 }
 
-// newShard returns a shard with no keys.
-func newShard() shard {
-	return shard{keys: map[string]entry{}, expiring: map[string](){}, cursor: 0, past: []string{}}
+// newShard returns a shard with no keys, its table keyed by seed.
+func newShard(seed maphash.Seed) shard {
+	return shard{table: newTable(seed), deadlines: map[string]i64{}, sets: map[string]*SortedSet{}, cursor: 0, past: []string{}}
 }
 
-// live lends the entry of key, or None when the key is missing or past
-// its deadline on the clock.
-func (s ref shard) live(key ref []byte, timeline clock) ref entry? {
-	found := s.keys.Get(key.Text())?
+// live returns the place of key, whose hash is hash, or None when the
+// key is missing or past its deadline on the clock.
+func (s ref shard) live(key ref []byte, hash u64, timeline clock) int? {
+	place := s.table.find(key, hash)?
 
-	if found.isPast(timeline) {
+	if s.isPast(place, timeline) {
 		return None
 	}
 
-	return Some(found)
+	return Some(place)
 }
 
-// liveMut lends the entry of key for changing, after taking the key
-// out when it is past its deadline, or returns None when it is missing.
-func (s mut shard) liveMut(key ref []byte, timeline clock) mut entry? {
-	s.dropIfPast(key, timeline)
-	return s.keys.GetMut(key.Text())
+// liveMut returns the place of key, after taking the key out when it is
+// past its deadline, or None when it is missing.
+func (s mut shard) liveMut(key ref []byte, hash u64, timeline clock) int? {
+	place := s.table.find(key, hash)?
+
+	if s.isPast(place, timeline) {
+		s.removeAt(place)
+		return None
+	}
+
+	return Some(place)
 }
 
-// put sets key's entry, the key's place among the expiring kept in step
-// with its deadline.
-func (s mut shard) put(key ref []byte, stored entry) {
-	s.track(key, stored.deadline)
-	s.keys.Insert(key.Text().Clone(), stored)
+// insert puts key, whose hash is hash and which the shard does not hold,
+// with value after it in one block, holding a sorted set when sorted
+// says so, and its deadline, and returns its place.
+func (s mut shard) insert(key ref []byte, hash u64, value ref []byte, sorted bool, deadline i64) int {
+	place := s.table.insert(key, hash, value, if sorted { sortedFlag } else { 0 })
+	s.setDeadline(place, deadline)
+
+	return place
 }
 
-// remove takes key out, and returns its entry, or None when it was
-// missing.
-func (s mut shard) remove(key ref []byte) entry? {
-	_ = s.expiring.Remove(key.Text())
-	return s.keys.Remove(key.Text())
+// remove takes key out, and reports whether it was there.
+func (s mut shard) remove(key ref []byte, hash u64) bool {
+	place := s.table.find(key, hash) ?? return false
+	s.removeAt(place)
+
+	return true
 }
 
-// track keeps key among the expiring when deadline is one, and takes it
-// out when it is noDeadline.
-func (s mut shard) track(key ref []byte, deadline i64) {
+// removeAt takes the key at place out, with its deadline and its set.
+func (s mut shard) removeAt(place int) {
+	flags := s.table.flags(place)
+
+	if flags&expiringFlag != 0 {
+		_ = s.deadlines.Remove(s.table.key(place).Text())
+	}
+
+	if flags&sortedFlag != 0 {
+		_ = s.sets.Remove(s.table.key(place).Text())
+	}
+
+	s.table.take(place)
+}
+
+// deadlineAt returns the deadline of the key at place, noDeadline for
+// none.
+func (s ref shard) deadlineAt(place int) i64 {
+	if s.table.flags(place)&expiringFlag == 0 {
+		return noDeadline
+	}
+
+	return *(s.deadlines.Get(s.table.key(place).Text()) ?? ref noDeadline)
+}
+
+// setDeadline gives the key at place deadline, noDeadline taking its
+// deadline away, and keeps its flags and the map of deadlines in step.
+func (s mut shard) setDeadline(place int, deadline i64) {
+	flags := s.table.flags(place)
+
 	if deadline == noDeadline {
-		_ = s.expiring.Remove(key.Text())
+		if flags&expiringFlag != 0 {
+			s.table.setFlags(place, flags & ^expiringFlag)
+			_ = s.deadlines.Remove(s.table.key(place).Text())
+		}
+
 		return
 	}
 
-	if !s.expiring.Contains(key.Text()) {
-		s.expiring.Insert(key.Text().Clone(), ())
-	}
+	s.table.setFlags(place, flags|expiringFlag)
+	*s.deadlines.GetOrInsert(s.table.key(place).Text().Clone(), deadline) = deadline
 }
 
-// dropIfPast takes key out when it is past its deadline on the clock.
-func (s mut shard) dropIfPast(key ref []byte, timeline clock) {
-	found := s.keys.Get(key.Text()) ?? return
-
-	if found.isPast(timeline) {
-		_ = s.remove(key)
-	}
+// isPast reports whether the key at place has a deadline the clock has
+// reached. The clock is read only for a key with a deadline.
+func (s ref shard) isPast(place int, timeline clock) bool {
+	deadline := s.deadlineAt(place)
+	return deadline != noDeadline && deadline <= timeline.now()
 }
 
-// sweep takes out keys past their deadline at now, walking the expiring
-// keys from where the last sweep stopped, sweepSample at a time, and
-// again while more than a quarter of those it looked at were past, up
-// to sweepRounds. It returns how many it took out.
+// textAt lends the string the key at place holds, or fails with
+// WrongKind.
+func (s ref shard) textAt(place int) Result<ref []byte, Failure> {
+	if s.table.flags(place)&sortedFlag != 0 {
+		return Err(WrongKind)
+	}
+
+	return Ok(s.table.value(place))
+}
+
+// writeText makes the key at place hold the string value, a set it held
+// let go.
+func (s mut shard) writeText(place int, value ref []byte) {
+	flags := s.table.flags(place)
+
+	if flags&sortedFlag != 0 {
+		_ = s.sets.Remove(s.table.key(place).Text())
+		s.table.setFlags(place, flags & ^sortedFlag)
+	}
+
+	s.table.write(place, value)
+}
+
+// appendText adds value at the end of the string the key at place
+// holds, and returns its new length, or fails with WrongKind.
+func (s mut shard) appendText(place int, value ref []byte) Result<int, Failure> {
+	if s.table.flags(place)&sortedFlag != 0 {
+		return Err(WrongKind)
+	}
+
+	s.table.extend(place, value)
+	return Ok(len(s.table.value(place)))
+}
+
+// kindAt returns what the key at place holds.
+func (s ref shard) kindAt(place int) Kind {
+	return if s.table.flags(place)&sortedFlag != 0 { Sorted } else { Text }
+}
+
+// setAt lends the sorted set the key at place holds, or fails with
+// WrongKind.
+func (s ref shard) setAt(place int) Result<ref SortedSet, Failure> {
+	if s.table.flags(place)&sortedFlag == 0 {
+		return Err(WrongKind)
+	}
+
+	found := s.sets.Get(s.table.key(place).Text()) ?? return Err(WrongKind)
+	return Ok(ref **found)
+}
+
+// setMutAt lends the sorted set the key at place holds for changing, or
+// fails with WrongKind.
+func (s mut shard) setMutAt(place int) Result<mut SortedSet, Failure> {
+	if s.table.flags(place)&sortedFlag == 0 {
+		return Err(WrongKind)
+	}
+
+	found := s.sets.GetMut(s.table.key(place).Text()) ?? return Err(WrongKind)
+	return Ok(mut **found)
+}
+
+// insertSet puts key, whose hash is hash and which the shard does not
+// hold, with an empty sorted set, and returns its place.
+func (s mut shard) insertSet(key ref []byte, hash u64) int {
+	s.sets.Insert(key.Text().Clone(), &NewSortedSet())
+	return s.insert(key, hash, "".Bytes(), true, noDeadline)
+}
+
+// sweep takes out keys past their deadline at now, walking the keys
+// with a deadline from where the last sweep stopped, sweepSample at a
+// time, and again while more than a quarter of those it looked at were
+// past, up to sweepRounds. It returns how many it took out.
 func (s mut shard) sweep(now i64) int {
 	removed := 0
 
@@ -99,7 +204,11 @@ func (s mut shard) sweep(now i64) int {
 
 		for {
 			key := s.past.Pop() ?? break
-			_ = s.remove(key.Bytes())
+			hash := maphash.Bytes(s.table.keys.seed, key.Bytes())
+
+			if !s.remove(key.Bytes(), hash) {
+				_ = s.deadlines.Remove(ref key) // a deadline whose key is gone goes too
+			}
 		}
 
 		removed += taken
@@ -112,14 +221,15 @@ func (s mut shard) sweep(now i64) int {
 	return removed
 }
 
-// collectPast looks at up to sweepSample expiring keys from the cursor,
-// going round to the first when it reaches the last, collects into past
-// those past their deadline at now, and returns how many it looked at.
+// collectPast looks at up to sweepSample keys with a deadline from the
+// cursor, going round to the first when it reaches the last, collects
+// into past those past their deadline at now, and returns how many it
+// looked at.
 func (s mut shard) collectPast(now i64) int {
 	looked := 0
 
-	for looked < sweepSample && looked < len(s.expiring) {
-		place, key, _ := s.expiring.Entry(s.cursor) ?? {
+	for looked < sweepSample && looked < len(s.deadlines) {
+		place, key, deadline := s.deadlines.Entry(s.cursor) ?? {
 			s.cursor = 0
 			continue
 		}
@@ -127,85 +237,10 @@ func (s mut shard) collectPast(now i64) int {
 		s.cursor = place + 1
 		looked++
 
-		// a key among the expiring that has no entry is taken out too
-		deadline := match s.keys.Get(key) {
-			Some(found) => found.deadline,
-			None => now,
-		}
-
-		if deadline != noDeadline && deadline <= now {
+		if *deadline <= now {
 			s.past.Push(key.Clone())
 		}
 	}
 
 	return looked
-}
-
-// An entry is a key's value and its deadline, noDeadline for none.
-struct entry {
-	value    value
-	deadline i64
-}
-
-// isPast reports whether the entry has a deadline the clock has reached.
-// The clock is read only for an entry with a deadline.
-func (e ref entry) isPast(timeline clock) bool {
-	return e.deadline != noDeadline && e.deadline <= timeline.now()
-}
-
-// overwrite makes the entry's value a string of the bytes given, written
-// over the string it held when its buffer is not much larger.
-func (e mut entry) overwrite(bytes ref []byte) {
-	match e.value.textMut() {
-		Ok(buf) => {
-			if cap(buf) >= len(bytes) && cap(buf) <= 2*len(bytes)+reuseSlack {
-				buf.Clear()
-				buf.Extend(bytes)
-				return
-			}
-		},
-		Err(_) => {},
-	}
-
-	e.value = text(bytes.Clone())
-}
-
-// A value is what a key holds.
-enum value {
-	text([]byte)
-	sorted(SortedSet)
-}
-
-// text lends the string a value holds, or fails with WrongKind.
-func (v ref value) text() Result<ref []byte, Failure> {
-	return match v {
-		text(bytes) => Ok(bytes),
-		_ => Err(WrongKind),
-	}
-}
-
-// textMut lends the string a value holds for changing, or fails with
-// WrongKind.
-func (v mut value) textMut() Result<mut []byte, Failure> {
-	return match v {
-		text(bytes) => Ok(bytes),
-		_ => Err(WrongKind),
-	}
-}
-
-// sorted lends the sorted set a value holds, or fails with WrongKind.
-func (v ref value) sorted() Result<ref SortedSet, Failure> {
-	return match v {
-		sorted(set) => Ok(set),
-		_ => Err(WrongKind),
-	}
-}
-
-// sortedMut lends the sorted set a value holds for changing, or fails
-// with WrongKind.
-func (v mut value) sortedMut() Result<mut SortedSet, Failure> {
-	return match v {
-		sorted(set) => Ok(set),
-		_ => Err(WrongKind),
-	}
 }

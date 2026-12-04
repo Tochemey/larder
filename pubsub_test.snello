@@ -1,0 +1,547 @@
+// Copyright (c) 2026 Arsene Gandote
+// Use of this source code is governed by the MIT License
+// that can be found in the LICENSE file.
+
+package larder
+
+import (
+	"expect"
+	"net"
+	"strings"
+	"sync"
+	"time"
+)
+
+// What a subscribed connection's PING is answered: pong and an empty
+// argument.
+const subscribedPong = "*2\r\n$4\r\npong\r\n$0\r\n\r\n"
+
+// The size of the reply to BIG, over a subscriber's hard limit.
+const bigReply = 33 * 1024 * 1024
+
+// The command a greeter subscribes each connection with.
+const greeterJoin = "*2\r\n$9\r\nSUBSCRIBE\r\n$4\r\nroom\r\n"
+
+// The channel a broker's connection publishes to as it ends, and what.
+const leftChannel = "room"
+const leftMessage = "left"
+
+// A broker is the pub/sub tests' handler: it gives each pub/sub command
+// to its PubSub, answers PING as Redis does in either context, and
+// refuses a GET in the subscribed context as Redis does.
+struct broker impl Handler<()> {
+	pubsub PubSub
+	ended  sync.Arc<sync.Counter> // the connections whose Closed ran
+}
+
+func (b ref broker) ServeRESP(conn mut Conn<()>, cmd ref Command) {
+	name := cmd.Name().Text().ToLower()
+
+	if cmd.Is("detach") { // the broker's own, in either context, for the tests of a subscriber that detaches
+		conn.Detach()
+		return
+	}
+
+	if conn.Subscribed() && !AllowedSubscribed(ref name) {
+		conn.WriteSubscribedOnly(ref name)
+		return
+	}
+
+	match {
+		cmd.Is("subscribe") => b.pubsub.Subscribe(conn, cmd),
+		cmd.Is("psubscribe") => b.pubsub.Psubscribe(conn, cmd),
+		cmd.Is("ssubscribe") => b.pubsub.Ssubscribe(conn, cmd),
+		cmd.Is("unsubscribe") => b.pubsub.Unsubscribe(conn, cmd),
+		cmd.Is("punsubscribe") => b.pubsub.Punsubscribe(conn, cmd),
+		cmd.Is("sunsubscribe") => b.pubsub.Sunsubscribe(conn, cmd),
+		cmd.Is("publish") => conn.WriteInt(b.pubsub.Publish(conn, cmd.Arg(1) ?? ref []byte{}, cmd.Arg(2) ?? ref []byte{})),
+		cmd.Is("spublish") => conn.WriteInt(b.pubsub.Spublish(conn, cmd.Arg(1) ?? ref []byte{}, cmd.Arg(2) ?? ref []byte{})),
+		cmd.Is("reset") => {
+			b.pubsub.Reset(conn)
+			conn.WriteString("RESET")
+		},
+		cmd.Is("ping") => {
+			if conn.Subscribed() {
+				conn.WriteRaw(subscribedPong.Bytes())
+			} else {
+				conn.WriteString("PONG")
+			}
+		},
+		cmd.Is("get") => conn.WriteNull(),
+		cmd.Is("big") => conn.WriteBulk(ref make([]byte, bigReply)),
+		cmd.Is("bigfrom") => {
+			reader := strings.NewReader(strings.Repeat("v", bigReply) ?? "")
+			_ = conn.WriteBulkFrom(i64(bigReply), mut reader)
+		},
+		cmd.Is("quit") => {
+			conn.WriteString("OK")
+			conn.Close()
+		},
+		_ => conn.WriteError("ERR unknown"),
+	}
+}
+
+func (b ref broker) Closed(conn mut Conn<()>, reason Failure?) {
+	_ = b.ended.Get().Add(1)
+	_ = b.pubsub.Publish(conn, leftChannel.Bytes(), leftMessage.Bytes())
+}
+
+// Detached answers each command a detached connection sends with its
+// name, until one is END.
+func (b ref broker) Detached(conn DetachedConn<()>) {
+	for {
+		name := detachedName(mut conn) ?? break
+		conn.WriteBulk(ref name)
+		_ = conn.Flush()
+
+		if name.Text() == detachedEnd {
+			break
+		}
+	}
+
+	_ = conn.Close()
+}
+
+// A greeter subscribes each connection to a room as it accepts it, and
+// answers nothing.
+struct greeter impl Handler<()> {
+	pubsub PubSub
+}
+
+func (g ref greeter) ServeRESP(conn mut Conn<()>, cmd ref Command) {
+	conn.WriteError("ERR unknown")
+}
+
+func (g ref greeter) Accept(conn mut Conn<()>) bool {
+	match Parse(greeterJoin.Bytes()) {
+		Ok(parsed) => g.pubsub.Subscribe(conn, ref parsed.Command()),
+		Err(_) => {},
+	}
+
+	return true
+}
+
+// A connection subscribed to a channel is sent what is published to it,
+// and a PUBLISH counts its receivers; a channel no one has counts none.
+func TestPubSubChannel() {
+	server, pubsub, _ := startBroker()
+	subscriber := dialServer(ref server)
+	publisher := dialServer(ref server)
+
+	send(mut subscriber, "SUBSCRIBE news sport\r\n")
+	expect.EqualSlice(ref readReplies(mut subscriber, 2), ref []string{"*3\r\n$9\r\nsubscribe\r\n$4\r\nnews\r\n:1\r\n", "*3\r\n$9\r\nsubscribe\r\n$5\r\nsport\r\n:2\r\n"})
+	expect.Equal(ref pubsub.NumSub("news".Bytes()), ref 1)
+	expect.Equal(ref pubsub.NumChannels(), ref 2)
+
+	send(mut publisher, "PUBLISH news hello\r\nPUBLISH weather sun\r\n")
+	expect.EqualSlice(ref readReplies(mut publisher, 2), ref []string{":1\r\n", ":0\r\n"})
+	expect.EqualSlice(ref readReplies(mut subscriber, 1), ref []string{"*3\r\n$7\r\nmessage\r\n$4\r\nnews\r\n$5\r\nhello\r\n"})
+	_ = expect.IsOk(server.Close())
+}
+
+// A pattern's subscriber is sent pmessage after the channel's
+// subscribers are sent message, and a connection with both is counted
+// twice.
+func TestPubSubPattern() {
+	server, pubsub, _ := startBroker()
+	subscriber := dialServer(ref server)
+	publisher := dialServer(ref server)
+
+	send(mut subscriber, "PSUBSCRIBE n* x?\r\nSUBSCRIBE news\r\n")
+	expect.EqualSlice(ref readReplies(mut subscriber, 3), ref []string{"*3\r\n$10\r\npsubscribe\r\n$2\r\nn*\r\n:1\r\n", "*3\r\n$10\r\npsubscribe\r\n$2\r\nx?\r\n:2\r\n", "*3\r\n$9\r\nsubscribe\r\n$4\r\nnews\r\n:3\r\n"})
+	expect.Equal(ref pubsub.NumPat(), ref 2)
+
+	send(mut publisher, "PUBLISH news hi\r\n")
+	expect.EqualSlice(ref readReplies(mut publisher, 1), ref []string{":2\r\n"})
+	expect.EqualSlice(ref readReplies(mut subscriber, 2), ref []string{"*3\r\n$7\r\nmessage\r\n$4\r\nnews\r\n$2\r\nhi\r\n", "*4\r\n$8\r\npmessage\r\n$2\r\nn*\r\n$4\r\nnews\r\n$2\r\nhi\r\n"})
+	_ = expect.IsOk(server.Close())
+}
+
+// UNSUBSCRIBE of no channel takes out every one, each answered in the
+// order it was subscribed, and answers once with a null channel when
+// there is none; a connection that never subscribed is answered so
+// too.
+func TestPubSubUnsubscribeAll() {
+	server, pubsub, _ := startBroker()
+	never := dialServer(ref server)
+	subscriber := dialServer(ref server)
+
+	send(mut never, "UNSUBSCRIBE\r\nPUNSUBSCRIBE a\r\n")
+	expect.EqualSlice(ref readReplies(mut never, 2), ref []string{"*3\r\n$11\r\nunsubscribe\r\n$-1\r\n:0\r\n", "*3\r\n$12\r\npunsubscribe\r\n$1\r\na\r\n:0\r\n"})
+
+	send(mut subscriber, "SUBSCRIBE a b\r\nPSUBSCRIBE p\r\nUNSUBSCRIBE\r\nUNSUBSCRIBE\r\n")
+	expect.EqualSlice(ref readReplies(mut subscriber, 6), ref []string{
+		"*3\r\n$9\r\nsubscribe\r\n$1\r\na\r\n:1\r\n",
+		"*3\r\n$9\r\nsubscribe\r\n$1\r\nb\r\n:2\r\n",
+		"*3\r\n$10\r\npsubscribe\r\n$1\r\np\r\n:3\r\n",
+		"*3\r\n$11\r\nunsubscribe\r\n$1\r\na\r\n:2\r\n",
+		"*3\r\n$11\r\nunsubscribe\r\n$1\r\nb\r\n:1\r\n",
+		"*3\r\n$11\r\nunsubscribe\r\n$-1\r\n:1\r\n",
+	})
+
+	expect.Equal(ref pubsub.NumChannels(), ref 0)
+	_ = expect.IsOk(server.Close())
+}
+
+// A connection in the subscribed context is refused a command it may
+// not run, as Redis words it, and is answered PING with an array; once
+// it has no subscription left it runs every command again.
+func TestPubSubContext() {
+	server, _, _ := startBroker()
+	client := dialServer(ref server)
+
+	send(mut client, "SUBSCRIBE a\r\nGET k\r\nPING\r\nUNSUBSCRIBE a\r\nGET k\r\nPING\r\n")
+	expect.EqualSlice(ref readReplies(mut client, 6), ref []string{
+		"*3\r\n$9\r\nsubscribe\r\n$1\r\na\r\n:1\r\n",
+		"-ERR Can't execute 'get': only (P|S)SUBSCRIBE / (P|S)UNSUBSCRIBE / PING / QUIT / RESET are allowed in this context\r\n",
+		subscribedPong,
+		"*3\r\n$11\r\nunsubscribe\r\n$1\r\na\r\n:0\r\n",
+		"$-1\r\n",
+		"+PONG\r\n",
+	})
+
+	_ = expect.IsOk(server.Close())
+}
+
+// Shard channels are a namespace of their own: their count is theirs
+// alone, SPUBLISH reaches them with smessage, and PUBLISH does not.
+func TestPubSubShardChannels() {
+	server, pubsub, _ := startBroker()
+	subscriber := dialServer(ref server)
+	publisher := dialServer(ref server)
+
+	send(mut subscriber, "SUBSCRIBE a\r\nSSUBSCRIBE s\r\n")
+	expect.EqualSlice(ref readReplies(mut subscriber, 2), ref []string{"*3\r\n$9\r\nsubscribe\r\n$1\r\na\r\n:1\r\n", "*3\r\n$10\r\nssubscribe\r\n$1\r\ns\r\n:1\r\n"})
+	expect.Equal(ref pubsub.ShardNumSub("s".Bytes()), ref 1)
+
+	send(mut publisher, "PUBLISH s m\r\nSPUBLISH s m\r\n")
+	expect.EqualSlice(ref readReplies(mut publisher, 2), ref []string{":0\r\n", ":1\r\n"})
+	expect.EqualSlice(ref readReplies(mut subscriber, 1), ref []string{"*3\r\n$8\r\nsmessage\r\n$1\r\ns\r\n$1\r\nm\r\n"})
+	_ = expect.IsOk(server.Close())
+}
+
+// RESET takes out every subscription with no answer of its own, and a
+// connection that ends is taken out of every channel it had.
+func TestPubSubResetAndEnd() {
+	server, pubsub, _ := startBroker()
+	reset := dialServer(ref server)
+	leaving := dialServer(ref server)
+
+	send(mut reset, "SUBSCRIBE a\r\nPSUBSCRIBE p*\r\nRESET\r\nPING\r\n")
+	expect.EqualSlice(ref readReplies(mut reset, 4), ref []string{"*3\r\n$9\r\nsubscribe\r\n$1\r\na\r\n:1\r\n", "*3\r\n$10\r\npsubscribe\r\n$2\r\np*\r\n:2\r\n", "+RESET\r\n", "+PONG\r\n"})
+	expect.Equal(ref pubsub.NumPat(), ref 0)
+
+	send(mut leaving, "SUBSCRIBE b\r\n")
+	_ = readReplies(mut leaving, 1)
+	expect.Equal(ref pubsub.NumSub("b".Bytes()), ref 1)
+
+	send(mut leaving, "QUIT\r\n")
+	expect.EqualSlice(ref readReplies(mut leaving, 1), ref []string{"+OK\r\n"})
+	expect.True(isClosed(mut leaving))
+
+	time.Sleep(settleTime)
+	expect.Equal(ref pubsub.NumSub("b".Bytes()), ref 0)
+	expect.Equal(ref pubsub.NumChannels(), ref 0)
+	_ = expect.IsOk(server.Close())
+}
+
+// PUBSUB CHANNELS lists the channels that have a subscriber, those a
+// pattern matches when it is given.
+func TestPubSubChannels() {
+	server, pubsub, _ := startBroker()
+	subscriber := dialServer(ref server)
+
+	send(mut subscriber, "SUBSCRIBE news.a news.b other\r\n")
+	_ = readReplies(mut subscriber, 3)
+
+	expect.Equal(ref len(pubsub.Channels(None)), ref 3)
+
+	matched := pubsub.Channels(Some("news.*".Bytes()))
+	expect.Equal(ref len(matched), ref 2)
+	_ = expect.IsOk(server.Close())
+}
+
+// startBroker starts a server of a broker and returns it with its
+// PubSub and its count of ended connections.
+func startBroker() (Server<broker, ()>, PubSub, sync.Arc<sync.Counter>) {
+	pubsub := NewPubSub()
+	ended := sync.NewArc(sync.NewCounter(0))
+	server := NewServer<broker, ()>(testAddress, broker{pubsub: pubsub.Clone(), ended: ended.Clone()})
+
+	spawn serveBroker(server.Clone())
+	waitListening(ref server)
+
+	return (server, pubsub, ended)
+}
+
+// serveBroker serves a broker's server until it is closed.
+func serveBroker(server Server<broker, ()>) {
+	_ = server.ListenAndServe()
+}
+
+// A reply of the connection's own is not counted against the limit of
+// what is published to it: one over the hard limit reaches a connection
+// whose socket a subscription split whole.
+func TestPubSubLargeReply() {
+	server, _, _ := startBroker()
+	client := dialServer(ref server)
+
+	send(mut client, "SUBSCRIBE a\r\nUNSUBSCRIBE a\r\nBIG\r\n")
+	replies := readReplies(mut client, 3)
+	expect.Equal(ref replies[2].Len(), ref (bigReply + len("$34603008\r\n\r\n")))
+	_ = expect.IsOk(server.Close())
+}
+
+// A protocol error a subscriber sends is answered before its connection
+// ends, as any connection's is.
+func TestPubSubProtocolError() {
+	server, _, _ := startBroker()
+	client := dialServer(ref server)
+
+	send(mut client, "SUBSCRIBE a\r\n*x\r\n")
+	expect.EqualSlice(ref readReplies(mut client, 2), ref []string{"*3\r\n$9\r\nsubscribe\r\n$1\r\na\r\n:1\r\n", "-ERR Protocol error: invalid multibulk length\r\n"})
+	expect.True(isClosed(mut client))
+	_ = expect.IsOk(server.Close())
+}
+
+// A subscriber is not closed for being idle, as Redis closes none,
+// however short the server's idle time: it is sent what is published
+// after it.
+func TestPubSubNotIdle() {
+	server, pubsub, _ := startBroker()
+	server.SetIdleClose(shortIdle)
+	subscriber := dialServer(ref server)
+
+	send(mut subscriber, "SUBSCRIBE a\r\n")
+	_ = readReplies(mut subscriber, 1)
+	time.Sleep(4 * shortIdle)
+
+	expect.Equal(ref pubsub.PublishNow("a".Bytes(), "late".Bytes()), ref 1)
+	expect.EqualSlice(ref readReplies(mut subscriber, 1), ref []string{"*3\r\n$7\r\nmessage\r\n$1\r\na\r\n$4\r\nlate\r\n"})
+	_ = expect.IsOk(server.Close())
+}
+
+// A subscriber whose outbox was dropped is not counted, nor its channel
+// listed, though the registry still holds it until a publish prunes
+// it.
+func TestRegistryCountsLive() {
+	registry := newChannelRegistry()
+	live, _ := testOutbox(stalledWrite)
+	dropped, _ := testOutbox(stalledWrite)
+	dropped.Get().finish(false)
+
+	{
+		shard := registry.shardOf("a".Bytes()).Write()
+		shard.Get().Insert("a".Clone(), []subscriber{subscriber{connection: 1, box: live.Clone()}, subscriber{connection: 2, box: dropped.Clone()}})
+	}
+
+	{
+		shard := registry.shardOf("b".Bytes()).Write()
+		shard.Get().Insert("b".Clone(), []subscriber{subscriber{connection: 2, box: dropped.Clone()}})
+	}
+
+	expect.Equal(ref registry.subscriberCount("a".Bytes()), ref 1)
+	expect.Equal(ref registry.subscriberCount("b".Bytes()), ref 0)
+	expect.Equal(ref registry.channelCount(), ref 1)
+	expect.Equal(ref len(registry.names(None)), ref 1)
+}
+
+// A publisher that never reads its replies holds up no subscriber: its
+// connection flushes its subscribers before it flushes the batch's
+// replies, here a reply too large for the socket, so the message it
+// published reaches the subscriber while that flush waits.
+func TestPubSubSilentPublisher() {
+	server, _, _ := startBroker()
+	subscriber := dialServer(ref server)
+	silent := dialServer(ref server)
+
+	send(mut subscriber, "SUBSCRIBE c\r\n")
+	_ = readReplies(mut subscriber, 1)
+
+	send(mut silent, "PUBLISH c heard\r\nBIG\r\n")
+	expect.True(sawMessage(mut subscriber, "heard"))
+	_ = expect.IsOk(server.Close())
+}
+
+// The subscribers a batch published to are flushed before a WriteBulkFrom that
+// waits on a client that never reads, as before the batch's flush.
+func TestPubSubSilentPublisherStreams() {
+	server, _, _ := startBroker()
+	subscriber := dialServer(ref server)
+	silent := dialServer(ref server)
+
+	send(mut subscriber, "SUBSCRIBE c\r\n")
+	_ = readReplies(mut subscriber, 1)
+
+	send(mut silent, "PUBLISH c heard\r\nBIGFROM\r\n")
+	expect.True(sawMessage(mut subscriber, "heard"))
+	_ = expect.IsOk(server.Close())
+}
+
+// What a handler publishes as its connection ends reaches the
+// subscriber: the outboxes it filled are flushed after it returns.
+func TestPubSubPublishOnClose() {
+	server, _, _ := startBroker()
+	subscriber := dialServer(ref server)
+	leaving := dialServer(ref server)
+
+	send(mut subscriber, "SUBSCRIBE room\r\n")
+	_ = readReplies(mut subscriber, 1)
+
+	send(mut leaving, "QUIT\r\n")
+	_ = readReplies(mut leaving, 1)
+	expect.True(sawMessage(mut subscriber, leftMessage))
+	_ = expect.IsOk(server.Close())
+}
+
+// A client that half-closes its connection is still sent the replies
+// of its last batch, as a connection whose socket is whole is.
+func TestPubSubHalfClose() {
+	server, _, _ := startBroker()
+	client := dialServer(ref server)
+
+	send(mut client, "SUBSCRIBE a\r\nPING\r\n")
+	_ = expect.IsOk(client.CloseWrite())
+	expect.EqualSlice(ref readReplies(mut client, 2), ref []string{"*3\r\n$9\r\nsubscribe\r\n$1\r\na\r\n:1\r\n", subscribedPong})
+	expect.True(isClosed(mut client))
+	_ = expect.IsOk(server.Close())
+}
+
+// A pattern whose subscribers were all dropped is not counted.
+func TestNumPatCountsLive() {
+	pubsub := NewPubSub()
+	dropped, _ := testOutbox(stalledWrite)
+	dropped.Get().finish(false)
+
+	{
+		patterns := pubsub.state.Get().patterns.Write()
+		patterns.Get().Push(patternEntry{pattern: "p*".Bytes().Clone(), subscribers: []subscriber{subscriber{connection: 1, box: dropped.Clone()}}})
+	}
+
+	expect.Equal(ref pubsub.NumPat(), ref 0)
+}
+
+// A subscription a handler makes as it accepts a connection is answered
+// at once, and what is published reaches the connection though it has
+// sent nothing.
+func TestPubSubSubscribeOnAccept() {
+	pubsub := NewPubSub()
+	server := NewServer<greeter, ()>(testAddress, greeter{pubsub: pubsub.Clone()})
+	spawn serveGreeter(server.Clone())
+	waitListening(ref server)
+	client := dialServer(ref server)
+
+	expect.EqualSlice(ref readReplies(mut client, 1), ref []string{"*3\r\n$9\r\nsubscribe\r\n$4\r\nroom\r\n:1\r\n"})
+	expect.Equal(ref pubsub.PublishNow("room".Bytes(), "hello".Bytes()), ref 1)
+	expect.True(sawMessage(mut client, "hello"))
+	_ = expect.IsOk(server.Close())
+}
+
+// A subscriber that detaches is still sent what is published to it,
+// and its handler's replies go through its outbox; a PUBLISH that comes
+// with DETACH reaches its subscribers, and so does what the handler
+// publishes as it is told of the detaching.
+func TestPubSubDetach() {
+	server, _, _ := startBroker()
+	watcher := dialServer(ref server)
+	subscriber := dialServer(ref server)
+	leaving := dialServer(ref server)
+
+	send(mut watcher, "SUBSCRIBE room\r\n")
+	_ = readReplies(mut watcher, 1)
+
+	send(mut subscriber, "SUBSCRIBE c\r\nDETACH\r\n")
+	_ = readReplies(mut subscriber, 1)
+	expect.True(sawMessage(mut watcher, leftMessage))
+
+	send(mut leaving, "PUBLISH c parting\r\nDETACH\r\nEND\r\n")
+	expect.True(sawMessage(mut subscriber, "parting"))
+
+	send(mut subscriber, "ECHOED\r\nEND\r\n")
+	expect.True(sawMessage(mut subscriber, "ECHOED"))
+	_ = expect.IsOk(server.Close())
+}
+
+// A subscriber that reads nothing holds up no one else while a
+// publisher waits on its socket: a publish to another channel, a count
+// of the channels, and a subscription of its own return at once.
+func TestPubSubStalledSubscriberHoldsNoOther() {
+	server, pubsub, _ := startBroker()
+	pubsub.SetWriteWait(stallWait)
+	stalled := dialServer(ref server)
+
+	send(mut stalled, "PSUBSCRIBE zz*\r\n")
+	_ = readReplies(mut stalled, 1)
+
+	done := sync.NewWaitGroup()
+	_ = done.Add(1)
+	spawn publishStalling(pubsub.Clone(), done.Clone())
+	time.Sleep(settleTime) // the publisher is in its write to the stalled subscriber
+	send(mut stalled, "PSUBSCRIBE other*\r\n")
+	time.Sleep(settleTime)
+
+	start := time.Now()
+	expect.Equal(ref pubsub.PublishNow("unrelated".Bytes(), "m".Bytes()), ref 0)
+	_ = pubsub.NumChannels()
+	_ = pubsub.NumPat()
+	expect.True(time.Since(start) < shortWait)
+
+	done.Wait()
+	_ = expect.IsOk(server.Close())
+}
+
+// A wait of zero or less is not taken.
+func TestSetWriteWait() {
+	pubsub := NewPubSub()
+	pubsub.SetWriteWait(0)
+	expect.Equal(ref pubsub.state.Get().writeWait.Load(), ref int(stalledWrite))
+
+	pubsub.SetWriteWait(shortWait)
+	expect.Equal(ref pubsub.state.Get().writeWait.Load(), ref int(shortWait))
+}
+
+// publishStalling publishes a message larger than a socket holds to
+// the zzz channel, and says when its write is done or given up.
+func publishStalling(pubsub PubSub, done sync.WaitGroup) {
+	defer done.Done()
+	message := make([]byte, stallingMessage)
+	_ = pubsub.PublishNow("zzz".Bytes(), ref message)
+}
+
+// serveGreeter serves a greeter's server until it is closed.
+func serveGreeter(server Server<greeter, ()>) {
+	_ = server.ListenAndServe()
+}
+
+// detachedName reads a detached connection's next command and returns
+// its name, copied, or None when the read fails.
+func detachedName(conn mut DetachedConn<()>) ([]byte)? {
+	return match conn.ReadCommand() {
+		Ok(cmd) => Some(cmd.Name().Clone()),
+		Err(_) => None,
+	}
+}
+
+// sawMessage reads what the subscriber is sent until a message of text
+// comes, and reports whether it came before the read's deadline.
+func sawMessage(client mut net.Conn, text ref string) bool {
+	got := []byte{}
+	buffer := make([]byte, drainBuffer)
+
+	for {
+		match client.Read(mut buffer) {
+			Ok(n) => {
+				if n == 0 {
+					return false
+				}
+
+				got.Extend(buffer[0:n])
+
+				if got.Text().Contains(text) {
+					return true
+				}
+			},
+			Err(_) => return false,
+		}
+	}
+}

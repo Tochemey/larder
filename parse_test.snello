@@ -46,6 +46,7 @@ func TestParseBatch() {
 		batchCase{"GET key\n", "GET,key", 8},
 		batchCase{"  a   b  \r\n", "a,b", 11},
 		batchCase{"\r\n\nPING\r\n", "PING", 9},
+		batchCase{"*0\r\n*-1\r\nPING\r\n", "PING", 15},
 		batchCase{"GET ke", "", 0},
 		batchCase{"PING\r\n*1\r\n$4\r\nPING\r\nPING\r\n", "PING;PING;PING", 26},
 		batchCase{"SET k \"hello world\"\r\n", "SET,k,hello world", 21},
@@ -70,16 +71,19 @@ func TestParseBatch() {
 // Every protocol error a server tells a client, with Redis's words.
 func TestParseRefused() {
 	cases := []refusedCase{
-		refusedCase{"*0\r\n", "Protocol error: invalid multibulk length"},
-		refusedCase{"*-1\r\n", "Protocol error: invalid multibulk length"},
 		refusedCase{"*abc\r\n", "Protocol error: invalid multibulk length"},
 		refusedCase{"*\r\n", "Protocol error: invalid multibulk length"},
 		refusedCase{"*1\n$4\r\nPING\r\n", "Protocol error: invalid multibulk length"},
 		refusedCase{"*1048577\r\n", "Protocol error: invalid multibulk length"},
 		refusedCase{"*1234567890123456789\r\n", "Protocol error: invalid multibulk length"},
+		refusedCase{"*+1\r\n$4\r\nPING\r\n", "Protocol error: invalid multibulk length"},
+		refusedCase{"*01\r\n$4\r\nPING\r\n", "Protocol error: invalid multibulk length"},
+		refusedCase{"*-0\r\n", "Protocol error: invalid multibulk length"},
 		refusedCase{"*1\r\n+PING\r\n", "Protocol error: expected '$', got '+'"},
 		refusedCase{"*1\r\n$-1\r\n", "Protocol error: invalid bulk length"},
 		refusedCase{"*1\r\n$x\r\n", "Protocol error: invalid bulk length"},
+		refusedCase{"*1\r\n$+4\r\nPING\r\n", "Protocol error: invalid bulk length"},
+		refusedCase{"*1\r\n$04\r\nPING\r\n", "Protocol error: invalid bulk length"},
 		refusedCase{"*1\r\n$4\nPING\r\n", "Protocol error: invalid bulk length"},
 		refusedCase{"*1\r\n$4\r\nPINGX\r\n", "Protocol error: invalid bulk length"},
 		refusedCase{"*1\r\n$536870913\r\n", "Protocol error: invalid bulk length"},
@@ -164,7 +168,7 @@ func TestParse() {
 	expect.True(more.Kind() == TooMuchData)
 	expect.Equal(ref more.Error(), "too much data")
 	expect.Equal(ref expect.IsErr(Parse("*1\r\n$4\r\nPING\r\n+".Bytes())).Error(), "too much data")
-	expect.True(expect.IsErr(Parse("*0\r\n".Bytes())).IsProtocol())
+	expect.True(expect.IsErr(Parse("*0\r\n".Bytes())).Kind() == Incomplete) // skipped, as Redis skips it: no command yet
 }
 
 // ReadNextCommand reads each form a server may be sent, a Tile38 frame

@@ -1,0 +1,219 @@
+// Copyright (c) 2026 Arsene Gandote
+// Use of this source code is governed by the MIT License
+// that can be found in the LICENSE file.
+
+// Subscribers is the benchmark's client of subscribers, which neither
+// valkey-benchmark nor memtier_benchmark has: it opens connections to
+// a server, Larder or Valkey, subscribes each to a channel, prints
+// "ready" once all are subscribed, then counts the messages they are
+// sent for a time, or holds them until it is ended, for the server's
+// memory to be read.
+//
+//	subscribers --host bench-server --connections 50 --seconds 30
+//	subscribers --host bench-server --connections 10000 --each
+package main
+
+import (
+	"cli"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"strconv"
+	"sync"
+	"time"
+
+	"larder"
+)
+
+// How much a connection reads at a time, and how long the program
+// sleeps between looks while it holds its connections.
+const readSize = 64 * 1024
+const holdSleep = time.Hour
+
+// The status the program ends with when a connection fails.
+const failedStatus = 1
+
+// What a connection the server ends before its confirmation says.
+const endedText = "the server ended the connection before it answered SUBSCRIBE"
+
+// The command a connection that does not subscribe sends, and the
+// server's answer.
+const pingCommand = "*1\r\n$4\r\nPING\r\n"
+const pongAnswer = "+PONG\r\n"
+
+// The prefix of the channel each connection subscribes to with --each.
+const eachPrefix = "channel:"
+
+// The elements of a SUBSCRIBE command, of its confirmation, and of a
+// message.
+const subscribeLength = 2
+const confirmationLength = 3
+const messageLength = 3
+
+// Options is the client's command line.
+struct Options @cli.Help("Subscribers for Larder's benchmark: connections that subscribe and count what they are sent.") {
+	Host        string = "127.0.0.1" @cli.Help("the server's host")
+	Port        int    = 6379        @cli.Short('p') @cli.Help("the server's port")
+	Connections int    = 50          @cli.Short('c') @cli.Help("how many connections subscribe")
+	Each        bool                 @cli.Help("subscribe each connection to a channel of its own, channel:N, not to one they share")
+	Channel     string = "news"      @cli.Help("the channel the connections share")
+	Message     string = "hello"     @cli.Help("the message the publisher sends, which sets a message's size")
+	Seconds     int                  @cli.Help("how long to count what is sent once every connection subscribed; 0 holds them until the program is ended")
+	Subscribe   bool   = true        @cli.Help("subscribe each connection; --no-subscribe sends PING instead, for the memory of a connection alone")
+}
+
+func main() {
+	options := match cli.Parse<Options>(ref os.Args) {
+		Ok(parsed) => parsed,
+		Err(mistake) => {
+			mistake.Exit()
+			return
+		},
+	}
+
+	connections := []net.Conn{}
+
+	for i := 0; i < options.Connections; i++ {
+		channel := channelOf(ref options, i)
+
+		opened := if options.Subscribe { subscribed(ref options, ref channel) } else { pinged(ref options) }
+
+		match opened {
+			Ok(conn) => connections.Push(conn),
+			Err(e) => {
+				fmt.Fprintln(mut os.Stderr(), "subscribers:", e)
+				os.Exit(failedStatus)
+			},
+		}
+	}
+
+	fmt.Println("ready", options.Connections)
+
+	if options.Seconds <= 0 {
+		for {
+			time.Sleep(holdSleep)
+		}
+	}
+
+	received := sync.NewArc(sync.NewCounter(0))
+	done := sync.NewWaitGroup()
+	deadline := time.Now().Add(time.Duration(options.Seconds) * time.Second)
+
+	for len(connections) > 0 {
+		conn := connections.Pop() ?? break
+		_ = done.Add(1)
+		spawn count(conn, deadline, received.Clone(), done.Clone())
+	}
+
+	done.Wait()
+	fmt.Println("messages", received.Get().Load()/messageSize(ref options.Channel, ref options.Message))
+}
+
+// channelOf returns the channel connection i subscribes to.
+func channelOf(options ref Options, i int) string {
+	if options.Each {
+		return eachPrefix + strconv.Itoa(i)
+	}
+
+	return options.Channel.Clone()
+}
+
+// subscribed connects to the server, subscribes to channel, and returns
+// the connection once its confirmation is read whole.
+func subscribed(options ref Options, channel ref string) Result<net.Conn, io.Error> {
+	conn := net.Dial(ref options.Host, options.Port)?
+	_ = conn.Write(ref subscribeCommand(channel))?
+
+	readWhole(mut conn, confirmationSize(channel), ref options.Host)?
+
+	return Ok(conn)
+}
+
+// readWhole reads size bytes of the server's answer from conn.
+func readWhole(conn mut net.Conn, size int, host ref string) Result<(), io.Error> {
+	buffer := make([]byte, size)
+	at := 0
+
+	for at < len(buffer) {
+		n := conn.Read(mut buffer[at:])?
+
+		if n == 0 {
+			return Err(io.NewError("read", host.Clone(), endedText, io.Other))
+		}
+
+		at += n
+	}
+
+	return Ok(())
+}
+
+// pinged connects to the server and returns the connection once its
+// answer to PING is read whole.
+func pinged(options ref Options) Result<net.Conn, io.Error> {
+	conn := net.Dial(ref options.Host, options.Port)?
+	_ = conn.Write(pingCommand.Bytes())?
+	readWhole(mut conn, len(pongAnswer), ref options.Host)?
+
+	return Ok(conn)
+}
+
+// count reads what conn is sent until deadline, and adds the bytes to
+// received.
+func count(conn net.Conn, deadline time.Time, received sync.Arc<sync.Counter>, done sync.WaitGroup) {
+	defer done.Done()
+	_ = conn.SetReadDeadline(deadline)
+
+	buffer := make([]byte, readSize)
+	total := 0
+
+	for {
+		match conn.Read(mut buffer) {
+			Ok(n) => {
+				if n == 0 {
+					break
+				}
+
+				total += n
+			},
+			Err(_) => break,
+		}
+	}
+
+	_ = received.Get().Add(total)
+}
+
+// subscribeCommand returns SUBSCRIBE channel as the protocol writes a
+// command.
+func subscribeCommand(channel ref string) []byte {
+	command := []byte{}
+	larder.AppendArray(mut command, subscribeLength)
+	larder.AppendBulkString(mut command, "SUBSCRIBE")
+	larder.AppendBulkString(mut command, channel)
+
+	return command
+}
+
+// confirmationSize returns the size of the server's answer to a first
+// SUBSCRIBE of channel: subscribe, the channel, and the count, 1.
+func confirmationSize(channel ref string) int {
+	answer := []byte{}
+	larder.AppendArray(mut answer, confirmationLength)
+	larder.AppendBulkString(mut answer, "subscribe")
+	larder.AppendBulkString(mut answer, channel)
+	larder.AppendInt(mut answer, 1)
+
+	return len(answer)
+}
+
+// messageSize returns the size of a message of channel as a subscriber
+// is sent it: message, the channel, and the message.
+func messageSize(channel ref string, message ref string) int {
+	frame := []byte{}
+	larder.AppendArray(mut frame, messageLength)
+	larder.AppendBulkString(mut frame, "message")
+	larder.AppendBulkString(mut frame, channel)
+	larder.AppendBulkString(mut frame, message)
+
+	return len(frame)
+}

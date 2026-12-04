@@ -6,6 +6,7 @@ package store
 
 import (
 	"expect"
+	"hash/maphash"
 	"math/rand"
 	"strconv"
 )
@@ -23,61 +24,91 @@ const checkEvery = 1000
 const seedHigh u64 = 42
 const seedLow u64 = 7
 
+// A member and its score as the model test's plain sorted list holds
+// them.
+struct modelItem {
+	score  f64
+	member []byte
+}
+
+// before reports whether the item comes before the one of score and
+// member.
+func (m ref modelItem) before(score f64, member ref []byte) bool {
+	return m.score < score || m.score == score && compareBytes(ref m.member, member) < 0
+}
+
 // A tree that is inserted into and removed from at random holds the
 // items a plain sorted list holds, in the same order and with the same
 // ranks, and keeps every rule of a B-tree on the way.
 func TestTreeAgainstModel() {
 	r := rand.New(seedHigh, seedLow)
 	t := newTree()
-	model := []item{}
-	scores := map[string]f64{}
+	members := newMemberStore(maphash.MakeSeed())
+	model := []modelItem{}
 
 	for change := 1; change <= modelChanges; change++ {
 		member := strconv.Itoa(r.IntN(modelMembers) ?? 0)
 
-		match scores.Remove(ref member) {
-			Some(score) => {
-				t.remove(score, member.Bytes())
+		match members.find(member.Bytes()) {
+			Some(id) => {
+				score := members.score(id)
+				t.remove(score, id, ref members.data)
+				members.remove(id)
 				_ = model.Remove(modelPlace(ref model, score, member.Bytes()))
 			},
 			None => {
 				score := f64(r.IntN(modelScores) ?? 0)
-				t.insert(score, member.Bytes().Clone())
-				model.Insert(modelPlace(ref model, score, member.Bytes()), item{score: score, member: member.Bytes().Clone()})
-				scores.Insert(member, score)
+				id := members.add(member.Bytes(), score)
+				t.insert(score, id, ref members.data)
+				model.Insert(modelPlace(ref model, score, member.Bytes()), modelItem{score: score, member: member.Bytes().Clone()})
 			},
 		}
 
 		if change%checkEvery == 0 {
-			checkTree(ref t, ref model)
+			checkTree(ref t, ref members, ref model)
 		}
 	}
 
 	for len(model) > 0 {
 		gone := model.Pop() ?? break
-		t.remove(gone.score, ref gone.member)
+		id := members.find(ref gone.member) ?? break
+		t.remove(gone.score, id, ref members.data)
+		members.remove(id)
 	}
 
-	checkTree(ref t, ref model)
+	checkTree(ref t, ref members, ref model)
 }
 
-// A walk lends the items from a rank, as many as asked or as there are.
-func TestTreeWalk() {
+// A walk starts at a rank and goes on as many items as asked or as there
+// are.
+func TestTreeStart() {
 	t := newTree()
+	members := newMemberStore(maphash.MakeSeed())
 
 	for i := 0; i < 100; i++ {
-		t.insert(f64(i), strconv.Itoa(i).Bytes().Clone())
+		score := f64(i)
+		t.insert(score, members.add(strconv.Itoa(i).Bytes(), score), ref members.data)
 	}
 
+	frames := []frame{}
+	left := t.start(95, 10, mut frames)
+	expect.Equal(ref left, ref 5)
+
 	got := []f64{}
-	for _, score := range t.walk(95, 10) {
-		got.Push(score)
+	for left > 0 {
+		last := frames[len(frames)-1]
+		got.Push(t.nodes[last.node].items[last.index].score)
+		left--
+
+		if left > 0 {
+			t.advance(mut frames)
+		}
 	}
 
 	expect.EqualSlice(ref got, ref []f64{95, 96, 97, 98, 99})
-	expect.Equal(ref countOf(t.walk(100, 5)), ref 0)
-	expect.Equal(ref countOf(t.walk(-1, 5)), ref 0)
-	expect.Equal(ref countOf(t.walk(0, 0)), ref 0)
+	expect.Equal(ref t.start(100, 5, mut frames), ref 0)
+	expect.Equal(ref t.start(-1, 5, mut frames), ref 0)
+	expect.Equal(ref t.start(0, 0, mut frames), ref 0)
 }
 
 // Bytes compare as their bytes do, a shorter one first when it starts
@@ -93,18 +124,27 @@ func TestCompareBytes() {
 // checkTree holds the tree to the model and to a B-tree's rules: the
 // items in order, every node's count right, every node but the root
 // between the least and the most items, and every leaf as deep.
-func checkTree(t ref tree, model ref []item) {
+func checkTree(t ref tree, members ref memberStore, model ref []modelItem) {
 	expect.Equal(ref t.len(), ref len(model))
+	expect.Equal(ref members.len(), ref len(model))
 
-	i := 0
-	for member, score := range t.walk(0, t.len()) {
-		expect.True(model[i].score == score)
+	frames := []frame{}
+	left := t.start(0, t.len(), mut frames)
+
+	for i := 0; i < left; i++ {
+		last := frames[len(frames)-1]
+		found := t.nodes[last.node].items[last.index]
+		member := members.member(found.member)
+
+		expect.True(model[i].score == found.score)
 		expect.EqualSlice(member, ref model[i].member)
-		expect.Equal(ref t.rank(score, member), ref i)
-		i++
-	}
+		expect.True(members.score(found.member) == found.score)
+		expect.Equal(ref t.rank(found.score, member, ref members.data), ref i)
 
-	expect.Equal(ref i, ref len(model))
+		if i+1 < left {
+			t.advance(mut frames)
+		}
+	}
 
 	leafDepth := -1
 	pending := []frame{frame{node: t.root, index: 0}}
@@ -118,7 +158,7 @@ func checkTree(t ref tree, model ref []item) {
 		expect.True(at.node == t.root || len(n.items) >= minDegree-1)
 
 		for j := 1; j < len(n.items); j++ {
-			expect.True(n.items[j-1].before(n.items[j].score, ref n.items[j].member))
+			expect.True(n.items[j-1].before(n.items[j].score, members.member(n.items[j].member), ref members.data))
 		}
 
 		if n.isLeaf() {
@@ -140,7 +180,7 @@ func checkTree(t ref tree, model ref []item) {
 
 // modelPlace returns the place of the item of score and member in the
 // sorted model, or where it would go.
-func modelPlace(model ref []item, score f64, member ref []byte) int {
+func modelPlace(model ref []modelItem, score f64, member ref []byte) int {
 	place := 0
 
 	for place < len(model) && model[place].before(score, member) {
@@ -148,15 +188,4 @@ func modelPlace(model ref []item, score f64, member ref []byte) int {
 	}
 
 	return place
-}
-
-// countOf counts what a walk lends.
-func countOf(walk RangeIter) int {
-	count := 0
-
-	for _ := range walk {
-		count++
-	}
-
-	return count
 }

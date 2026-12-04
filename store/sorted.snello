@@ -4,6 +4,11 @@
 
 package store
 
+import (
+	"hash/maphash"
+	"iter"
+)
+
 // What Add did.
 enum Change impl Copy, Eq {
 	// Added is a member that was not in the set.
@@ -29,24 +34,26 @@ enum Change impl Copy, Eq {
 //
 //	keys.ChangeSorted(key, true, func(set mut store.SortedSet) { added = set.Add(member, 1.5, store.Always) })?
 func (s ref Store) ChangeSorted(key ref []byte, create bool, change func(set mut SortedSet)) Result<bool, Failure> {
-	guard := s.shardOf(key).Write()
+	lock, hash := s.locate(key)
+	guard := lock.Write()
 	shard := guard.Get()
-	shard.dropIfPast(key, s.clock)
 
-	if !shard.keys.Contains(key.Text()) {
-		if !create {
-			return Ok(false)
-		}
+	place := match shard.liveMut(key, hash, s.clock) {
+		Some(found) => found,
+		None => {
+			if !create {
+				return Ok(false)
+			}
 
-		shard.put(key, entry{value: sorted(NewSortedSet()), deadline: noDeadline})
+			shard.insertSet(key, hash)
+		},
 	}
 
-	found := shard.keys.GetMut(key.Text()) ?? return Ok(false)
-	set := found.value.sortedMut()?
+	set := shard.setMutAt(place)?
 	change(set)
 
 	if set.Len() == 0 {
-		_ = shard.remove(key)
+		shard.removeAt(place)
 	}
 
 	return Ok(true)
@@ -56,43 +63,48 @@ func (s ref Store) ChangeSorted(key ref []byte, create bool, change func(set mut
 // lock, and reports whether the key is there; read is not called for a
 // missing key. It fails with WrongKind when the key holds no sorted set.
 func (s ref Store) ReadSorted(key ref []byte, read func(set ref SortedSet)) Result<bool, Failure> {
-	guard := s.shardOf(key).Read()
-	found := guard.Get().live(key, s.clock) ?? return Ok(false)
+	lock, hash := s.locate(key)
+	guard := lock.Read()
+	held := guard.Get()
+	place := held.live(key, hash, s.clock) ?? return Ok(false)
 
-	read(found.value.sorted()?)
+	read(held.setAt(place)?)
 	return Ok(true)
 }
 
 // A SortedSet is a set of members, each with a score, kept in order of
-// score and, for equal scores, of the members' bytes: a map from member
-// to score, and a tree of the scores and members that counts its items,
-// so that a member's rank and a range by rank cost time logarithmic in
-// the set's size.
+// score and, for equal scores, of the members' bytes: each member kept
+// once, with its score, in a store of the set's own that finds it by its
+// bytes, and a tree of the scores and the members' ids that counts its
+// items, so that a member's rank and where a range by rank starts cost
+// time logarithmic in the set's size.
 struct SortedSet {
-	scores map[string]f64
-	tree   tree
+	members memberStore
+	tree    tree
 }
 
-// NewSortedSet returns an empty SortedSet.
+// NewSortedSet returns an empty SortedSet, its members hashed under a
+// seed of its own.
 func NewSortedSet() SortedSet {
-	return SortedSet{scores: map[string]f64{}, tree: newTree()}
+	return SortedSet{members: newMemberStore(maphash.MakeSeed()), tree: newTree()}
 }
 
 // Len returns the number of members.
 func (s ref SortedSet) Len() int {
-	return len(s.scores)
+	return s.members.len()
 }
 
 // Score returns member's score, or None when it is not in the set.
 func (s ref SortedSet) Score(member ref []byte) f64? {
-	return Some(*s.scores.Get(member.Text())?)
+	id := s.members.find(member)?
+	return Some(s.members.score(id))
 }
 
 // Rank returns the number of members before member, or None when it is
 // not in the set.
 func (s ref SortedSet) Rank(member ref []byte) int? {
-	score := s.Score(member)?
-	return Some(s.tree.rank(score, member))
+	id := s.members.find(member)?
+	return Some(s.tree.rank(s.members.score(id), member, ref s.members.data))
 }
 
 // Add gives member the score, as when says: always, only when member is
@@ -103,40 +115,46 @@ func (s mut SortedSet) Add(member ref []byte, score f64, when Condition) Result<
 		return Err(NotFloat)
 	}
 
-	old := s.Score(member)
+	id := s.members.find(member)
 
 	written := match when {
 		Always => true,
-		IfAbsent => old.IsNone(),
-		IfPresent => old.IsSome(),
+		IfAbsent => id.IsNone(),
+		IfPresent => id.IsSome(),
 	}
 
 	if !written {
 		return Ok(Skipped)
 	}
 
-	return Ok(s.write(member, old, score))
+	return Ok(s.write(member, id, score))
 }
 
 // Increment adds by to member's score, a member not in the set taken to
 // have 0, and returns the new score. It fails with NotANumber when the
 // sum is not a number, an infinity added to its opposite.
 func (s mut SortedSet) Increment(member ref []byte, by f64) Result<f64, Failure> {
-	old := s.Score(member)
-	sum := (old ?? 0) + by
+	id := s.members.find(member)
+	old := match id {
+		Some(found) => s.members.score(found),
+		None => 0.0,
+	}
+
+	sum := old + by
 
 	if sum != sum {
 		return Err(NotANumber)
 	}
 
-	_ = s.write(member, old, sum)
+	_ = s.write(member, id, sum)
 	return Ok(sum)
 }
 
 // Remove takes member out of the set, and reports whether it was there.
 func (s mut SortedSet) Remove(member ref []byte) bool {
-	score := s.scores.Remove(member.Text()) ?? return false
-	s.tree.remove(score, member)
+	id := s.members.find(member) ?? return false
+	s.tree.remove(s.members.score(id), id, ref s.members.data)
+	s.members.remove(id)
 
 	return true
 }
@@ -152,30 +170,64 @@ func (s ref SortedSet) Range(start int, stop int) RangeIter {
 	last := if stop < 0 { size + stop } else { min(stop, size-1) }
 	count := if first > last { 0 } else { last - first + 1 }
 
-	return s.tree.walk(first, count)
+	frames := []frame{}
+	left := s.tree.start(first, count, mut frames)
+
+	return RangeIter{set: s, frames: frames, left: left}
 }
 
-// write gives member the score, and says what changed.
-func (s mut SortedSet) write(member ref []byte, old f64?, score f64) Change {
-	match old {
-		Some(previous) => {
+// write gives member the score, the member of id when it is one, and
+// says what changed.
+func (s mut SortedSet) write(member ref []byte, id u32?, score f64) Change {
+	match id {
+		Some(found) => {
+			previous := s.members.score(found)
+
 			if previous == score {
 				return Unchanged
 			}
 
-			s.tree.remove(previous, member)
-			s.tree.insert(score, member.Clone())
-			if slot := s.scores.GetMut(member.Text()) {
-				*slot = score
-			}
+			s.tree.remove(previous, found, ref s.members.data)
+			s.members.setScore(found, score)
+			s.tree.insert(score, found, ref s.members.data)
 
 			return Updated
 		},
 		None => {
-			s.tree.insert(score, member.Clone())
-			s.scores.Insert(member.Text().Clone(), score)
+			added := s.members.add(member, score)
+			s.tree.insert(score, added, ref s.members.data)
 
 			return Added
 		},
 	}
+}
+
+// A RangeIter walks a sorted set's members in order from a rank, lending
+// each with its score.
+struct RangeIter impl iter.Iterator<(ref []byte, f64)> {
+	set    ref SortedSet
+	frames []frame
+	left   int
+}
+
+// Len returns how many members the walk has left to lend.
+func (it ref RangeIter) Len() int {
+	return it.left
+}
+
+// Next returns the next member and its score, or None past the last.
+func (it mut RangeIter) Next() (ref []byte, f64)? {
+	if it.left <= 0 {
+		return None
+	}
+
+	it.left--
+	last := it.frames[len(it.frames)-1]
+	found := it.set.tree.nodes[last.node].items[last.index]
+
+	if it.left > 0 {
+		it.set.tree.advance(mut it.frames)
+	}
+
+	return Some((it.set.members.data.keyOf(found.member), found.score))
 }

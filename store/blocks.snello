@@ -1,0 +1,354 @@
+// Copyright (c) 2026 Arsene Gandote
+// Use of this source code is governed by the MIT License
+// that can be found in the LICENSE file.
+
+package store
+
+// The size of a chunk, the bits of a location an offset in a chunk
+// takes, and the most chunks a shard has, the bits left below the top
+// one.
+const chunkSize = 65536
+const offsetBits u32 = 16
+const offsetMask u32 = 0xFFFF
+const maxChunks = 32768
+
+// A block larger than this is a block of its own, not in a chunk, its
+// location the index in the list of large blocks with this bit set.
+const largeLimit = chunkSize / 16
+const largeBit u32 = 0x80000000
+
+// A block's flags: dead, taken out or replaced; holding a sorted set;
+// having a deadline in the shard's map of them.
+const deadFlag u8 = 1
+const sortedFlag u8 = 2
+const expiringFlag u8 = 4
+
+// The bits of a varint's byte that carry the number, and the bit that
+// says another byte follows.
+const varintBits = 7
+const varintMore byte = 0x80
+const varintValue byte = 0x7F
+
+// A chunk below this share of live bytes, as a fraction, is queued to
+// be compacted.
+const compactBelow = 2
+
+// The most live blocks a write moves out of a chunk being compacted, and
+// the most blocks it looks at, dead ones among them, so that no write
+// waits long.
+const compactMoves = 4
+const compactLooks = 64
+
+// A block store holds blocks, a shard's keys or a sorted set's members, each
+// a byte of flags, the key's length and the value's as varints, then the
+// key and the value: packed into chunks of chunkSize, filled from their
+// start, or, larger than largeLimit, each a block of its own. Its first
+// chunk starts empty and is given twice its room each time it runs out,
+// so that a few blocks take a few bytes and not a chunk; a block store that
+// fills it is large, and opens each chunk after it whole. A block is
+// found by its location, a chunk's number and an offset, or the large
+// block's index with largeBit set.
+struct blockStore impl keySource {
+	chunks     [][]byte
+	live       []int    // the live bytes of each chunk
+	queued     []bool   // whether each chunk waits to be compacted
+	current    int      // the chunk being filled, -1 for none
+	freeChunks []int    // the numbers of chunks let go, for the next chunk
+	queue      []int    // the chunks waiting to be compacted, oldest first
+	cursor     int      // where the compaction of the first queued chunk goes on from
+	large      [][]byte
+	freeLarge  []int
+}
+
+// The parts of a block, found from its header: its flags, where its key
+// starts and ends, and where its value ends, in the bytes that hold it.
+struct parts impl Copy {
+	flags    u8
+	keyStart int
+	keyEnd   int
+	end      int
+}
+
+// newBlockStore returns a block store of no blocks.
+func newBlockStore() blockStore {
+	return blockStore{chunks: [][]byte{}, live: []int{}, queued: []bool{}, current: -1, freeChunks: []int{}, queue: []int{}, cursor: 0, large: [][]byte{}, freeLarge: []int{}}
+}
+
+// allocate writes a block of flags, key and value and returns its
+// location.
+func (a mut blockStore) allocate(flags u8, key ref []byte, value ref []byte) u32 {
+	size := blockSize(len(key), len(value))
+
+	if size > largeLimit {
+		return a.allocateLarge(flags, key, value)
+	}
+
+	if a.current < 0 || chunkSize-len(a.chunks[a.current]) < size {
+		if !a.openChunk() {
+			return a.allocateLarge(flags, key, value)
+		}
+	}
+
+	if cap(a.chunks[a.current])-len(a.chunks[a.current]) < size {
+		a.chunks[a.current] = grown(ref a.chunks[a.current], size)
+	}
+
+	chunk := mut a.chunks[a.current]
+	offset := len(chunk)
+	writeBlock(chunk, flags, key, value)
+	a.live[a.current] += size
+
+	return u32(a.current)<<offsetBits | u32(offset)
+}
+
+// keyOf lends the key of the block at location, as a keySource.
+func (a ref blockStore) keyOf(location u32) ref []byte {
+	return a.key(location)
+}
+
+// key lends the key of the block at location.
+func (a ref blockStore) key(location u32) ref []byte {
+	bytes, at := a.bytesAt(location)
+	found := partsOf(bytes, at)
+	return ref bytes[found.keyStart:found.keyEnd]
+}
+
+// value lends the value of the block at location.
+func (a ref blockStore) value(location u32) ref []byte {
+	bytes, at := a.bytesAt(location)
+	found := partsOf(bytes, at)
+	return ref bytes[found.keyEnd:found.end]
+}
+
+// flags returns the flags of the block at location.
+func (a ref blockStore) flags(location u32) u8 {
+	bytes, at := a.bytesAt(location)
+	return bytes[at]
+}
+
+// setFlags sets the flags of the block at location.
+func (a mut blockStore) setFlags(location u32, flags u8) {
+	bytes, at := a.bytesAtMut(location)
+	bytes[at] = flags
+}
+
+// overwrite writes value over the value of the block at location, which
+// is of its length.
+func (a mut blockStore) overwrite(location u32, value ref []byte) {
+	bytes, at := a.bytesAtMut(location)
+	found := partsOf(bytes, at)
+
+	for i := 0; i < len(value); i++ {
+		bytes[found.keyEnd+i] = value[i]
+	}
+}
+
+// free marks the block at location dead, lets a large block's memory go,
+// and queues a chunk left below half live to be compacted.
+func (a mut blockStore) free(location u32) {
+	if location&largeBit != 0 {
+		index := int(location &^ largeBit)
+		a.large[index] = []byte{}
+		a.freeLarge.Push(index)
+		return
+	}
+
+	chunk := int(location >> offsetBits)
+	at := int(location & offsetMask)
+	bytes := mut a.chunks[chunk]
+	found := partsOf(bytes, at)
+	bytes[at] |= deadFlag
+	a.live[chunk] -= found.end - at
+	a.queueIfSparse(chunk)
+}
+
+// release lets the chunk go, once compaction moved every live block out
+// of it, for its number to be taken by the next chunk opened.
+func (a mut blockStore) release(chunk int) {
+	a.chunks[chunk] = []byte{}
+	a.live[chunk] = 0
+	a.queued[chunk] = false
+	a.freeChunks.Push(chunk)
+}
+
+// nextToMove returns the location and the parts of the next live block
+// of the first chunk waiting to be compacted, letting go each chunk it
+// has gone through, or None when no chunk waits or it has looked at as
+// many blocks as looks allows, each look taken from it.
+func (a mut blockStore) nextToMove(looks mut int) (u32, parts)? {
+	for *looks > 0 {
+		chunk := *(a.queue.First() ?? return None)
+		at := a.cursor
+
+		if at >= len(a.chunks[chunk]) {
+			_ = a.queue.Remove(0)
+			a.cursor = 0
+			a.release(chunk)
+			continue
+		}
+
+		found := partsOf(ref a.chunks[chunk], at)
+		a.cursor = found.end
+		*looks--
+
+		if found.flags&deadFlag == 0 {
+			return Some((u32(chunk)<<offsetBits|u32(at), found))
+		}
+	}
+
+	return None
+}
+
+// queueIfSparse queues chunk to be compacted when it is below half live
+// and is not the one being filled.
+func (a mut blockStore) queueIfSparse(chunk int) {
+	if chunk != a.current && !a.queued[chunk] && a.live[chunk]*compactBelow < chunkSize {
+		a.queued[chunk] = true
+		a.queue.Push(chunk)
+	}
+}
+
+// openChunk makes a new chunk the one being filled, the chunk it
+// replaces queued when it is sparse, and reports false when the shard
+// has as many chunks as a location can name.
+func (a mut blockStore) openChunk() bool {
+	previous := a.current
+
+	if chunk := a.freeChunks.Pop() {
+		a.chunks[chunk].Grow(chunkSize)
+		a.current = chunk
+	} else {
+		if len(a.chunks) >= maxChunks {
+			return false
+		}
+
+		fresh := []byte{}
+
+		if previous >= 0 {
+			fresh.Grow(chunkSize)
+		}
+
+		a.chunks.Push(fresh)
+		a.live.Push(0)
+		a.queued.Push(false)
+		a.current = len(a.chunks) - 1
+	}
+
+	if previous >= 0 {
+		a.queueIfSparse(previous)
+	}
+
+	return true
+}
+
+// allocateLarge writes a block of its own and returns its location.
+func (a mut blockStore) allocateLarge(flags u8, key ref []byte, value ref []byte) u32 {
+	block := []byte{}
+	writeBlock(mut block, flags, key, value)
+
+	if index := a.freeLarge.Pop() {
+		a.large[index] = block
+		return u32(index) | largeBit
+	}
+
+	a.large.Push(block)
+	return u32(len(a.large)-1) | largeBit
+}
+
+// bytesAt lends the bytes that hold the block at location, and where in
+// them it starts.
+func (a ref blockStore) bytesAt(location u32) (ref []byte, int) {
+	if location&largeBit != 0 {
+		return (ref a.large[int(location & ^largeBit)], 0)
+	}
+
+	return (ref a.chunks[int(location>>offsetBits)], int(location&offsetMask))
+}
+
+// bytesAtMut lends the bytes that hold the block at location for
+// changing, and where in them it starts.
+func (a mut blockStore) bytesAtMut(location u32) (mut []byte, int) {
+	if location&largeBit != 0 {
+		return (mut a.large[int(location & ^largeBit)], 0)
+	}
+
+	return (mut a.chunks[int(location>>offsetBits)], int(location&offsetMask))
+}
+
+// blockSize returns the bytes a block of a key and a value of the given
+// lengths takes: its flags, the two lengths and the two.
+func blockSize(keyLength int, valueLength int) int {
+	return 1 + varintSize(keyLength) + varintSize(valueLength) + keyLength + valueLength
+}
+
+// grown returns chunk's bytes with room for size more: twice its room,
+// or what the bytes need when that is more, and never more than
+// chunkSize. The room is asked of an empty slice, which takes what it is
+// asked for exactly, where a slice that holds bytes would take twice its
+// room, past chunkSize.
+func grown(chunk ref []byte, size int) []byte {
+	room := []byte{}
+	room.Grow(min(chunkSize, max(2*cap(chunk), len(chunk)+size)))
+	room.Extend(chunk)
+
+	return room
+}
+
+// writeBlock writes a block of flags, key and value at the end of b.
+func writeBlock(b mut []byte, flags u8, key ref []byte, value ref []byte) {
+	b.Push(flags)
+	appendVarint(b, len(key))
+	appendVarint(b, len(value))
+	b.Extend(key)
+	b.Extend(value)
+}
+
+// partsOf reads the header of the block at in bytes.
+func partsOf(bytes ref []byte, at int) parts {
+	keyLength, afterKeyLength := readVarint(bytes, at+1)
+	valueLength, keyStart := readVarint(bytes, afterKeyLength)
+
+	return parts{flags: bytes[at], keyStart: keyStart, keyEnd: keyStart + keyLength, end: keyStart + keyLength + valueLength}
+}
+
+// appendVarint writes n, which is not negative, seven bits a byte, the
+// low bits first, each byte but the last with its top bit set.
+func appendVarint(b mut []byte, n int) {
+	for n >= int(varintMore) {
+		b.Push(byte(n)&varintValue | varintMore)
+		n >>= varintBits
+	}
+
+	b.Push(byte(n))
+}
+
+// readVarint reads the varint at in bytes, and returns it and where the
+// bytes after it start.
+func readVarint(bytes ref []byte, at int) (int, int) {
+	n := 0
+	shift := 0
+
+	for {
+		b := bytes[at]
+		at++
+		n |= int(b&varintValue) << shift
+
+		if b&varintMore == 0 {
+			return (n, at)
+		}
+
+		shift += varintBits
+	}
+}
+
+// varintSize returns the bytes the varint of n takes.
+func varintSize(n int) int {
+	size := 1
+
+	for n >= int(varintMore) {
+		n >>= varintBits
+		size++
+	}
+
+	return size
+}

@@ -92,14 +92,6 @@ enum listener {
 	Unix(net.UnixListener)
 }
 
-// An idleReader reads a connection, its read deadline set to idle
-// from each read, so that a client that sends nothing for that long
-// ends its connection.
-struct idleReader impl io.Reader {
-	socket mut net.Conn
-	idle   time.Duration
-}
-
 // ListenAndServe serves handler's commands on TCP at address,
 // "host:port" or ":6380" for every address, until the server ends; it
 // fails when it cannot listen.
@@ -266,15 +258,6 @@ func (l ref listener) addr() string {
 	}
 }
 
-// Read reads the connection, its deadline set first.
-func (r mut idleReader) Read(buf mut []byte) Result<int, io.Error> {
-	if r.idle > 0 {
-		r.socket.SetReadDeadline(time.Now().Add(r.idle))?
-	}
-
-	return r.socket.Read(mut buf)
-}
-
 // listen listens on network at address.
 func listen(network ref string, address ref string) Result<listener, io.Error> {
 	if *network == unixNetwork {
@@ -338,22 +321,33 @@ func acceptLoop<H: Handler<C>, C>(l listener, handler sync.Arc<H>, shared sync.A
 func serveConn<H: Handler<C>, C>(socket net.Conn, shared sync.Arc<H>, idle time.Duration, done sync.WaitGroup) {
 	defer done.Done()
 	handler := shared.Get()
-	conn := Conn<C>{out: []byte{}, socket: socket, context: None, closing: false, detaching: false, skipping: false, readBuffer: 0}
+	conn := Conn<C>{out: []byte{}, stream: Whole(socket), pubsub: None, owed: []sync.Arc<outbox>{}, context: None, closing: false, detaching: false, skipping: false, readBuffer: 0, deadlined: false}
+	accepted := handler.Accept(mut conn)
+	conn.flushSubscribers()
+	conn.flushOwn() // a subscription the handler made as it accepted
 
-	if !handler.Accept(mut conn) {
+	if !accepted {
 		return
 	}
 
 	input := newCommandBuffer()
 	reason := serveCommands(handler, mut conn, mut input, idle)
 
+	conn.flushSubscribers()
+
 	if !conn.detaching {
+		conn.endSubscriptions(reason.IsNone() || isProtocol(ref reason)) // its last replies are sent at the client's end or the handler's, or with a protocol error; let go when a read failed
 		handler.Closed(mut conn, reason)
+		conn.flushSubscribers()
 		return
 	}
 
+	conn.flushOwn() // what it put in its outbox before the handler took it is written
+
 	handler.Closed(mut conn, Some(failureOf(Detached, detachedText)))
-	handler.Detached(DetachedConn<C>{out: conn.out, socket: conn.socket, input: input, context: conn.context})
+	conn.flushSubscribers()
+	conn.flushOwn()
+	handler.Detached(DetachedConn<C>{out: conn.out, stream: conn.stream, pubsub: conn.pubsub, input: input, context: conn.context, deadlined: conn.deadlined})
 }
 
 // serveCommands runs the connection's commands, a batch at a time,
@@ -368,9 +362,14 @@ func serveCommands<H: Handler<C>, C>(handler ref H, conn mut Conn<C>, input mut 
 			conn.readBuffer = 0
 		}
 
-		reader := idleReader{socket: mut conn.socket, idle: idle}
+		subscribed := conn.Subscribed()
+		wait := if subscribed { 0 * time.Second } else { idle } // a subscriber has no idle time, as Redis gives it none
+		watch := watchOf(ref conn.pubsub, subscribed)
+		reader := streamReader{stream: mut conn.stream, idle: wait, armed: conn.deadlined, watch: watch}
+		read := input.readBatch(mut reader)
+		conn.deadlined = reader.armed
 
-		if failure := input.readBatch(mut reader).Err() {
+		if failure := read.Err() {
 			return endOf(conn, failure)
 		}
 
@@ -392,7 +391,9 @@ func serveCommands<H: Handler<C>, C>(handler ref H, conn mut Conn<C>, input mut 
 			return None
 		}
 
-		if failure := flushReplies(mut conn.socket, mut conn.out).Err() {
+		conn.flushSubscribers() // before its own flush, which may wait on this client: a subscriber is never held up by it
+
+		if failure := sendReplies(mut conn.stream, mut conn.pubsub, mut conn.out).Err() {
 			return Some(streamError(failure))
 		}
 
@@ -411,9 +412,21 @@ func endOf<C>(conn mut Conn<C>, failure Failure) Failure? {
 	}
 
 	if failure.IsProtocol() {
-		AppendError(mut conn.out, ref (genericReplyKind + failure.Error()))
-		_ = flushReplies(mut conn.socket, mut conn.out)
+		message := []byte{}
+		message.Extend(genericReplyKind.Bytes())
+		message.Extend(failure.Error().Bytes())
+		AppendError(mut conn.out, message.Text())
+		_ = sendReplies(mut conn.stream, mut conn.pubsub, mut conn.out)
 	}
 
 	return Some(failure)
+}
+
+// isProtocol reports whether a connection ended by a protocol error,
+// whose reply is to reach the client before the connection ends.
+func isProtocol(reason ref (Failure?)) bool {
+	return match reason {
+		Some(failure) => failure.IsProtocol(),
+		None => false,
+	}
 }

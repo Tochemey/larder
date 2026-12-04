@@ -1,6 +1,6 @@
 # Contributing to Larder
 
-Thank you for helping. This page says how a change is made and what it needs to be taken.
+Thank you for helping. This page says how a change is made and what it needs to be accepted.
 
 ## Before you start
 
@@ -8,14 +8,15 @@ Open an issue, or comment on one, before starting work that is more than a small
 
 ## Setting up
 
-Larder is built and tested with Snello `0.1.0-beta.1`, the release its CI installs, and `clang`, which `snello doctor` checks:
+Larder needs Snello, at least the version [snello.mod](snello.mod) names, and `clang`, which `snello doctor` checks. [Install Snello](https://github.com/snello-lang/snello#install) as its own page says, then:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/snello-lang/snello/main/release/install.sh | SNELLO_VERSION=0.1.0-beta.1 sh
 git clone https://github.com/Tochemey/larder
 cd larder
 make test
 ```
+
+The Makefile's targets:
 
 ```
 make build    # the server, ./larder
@@ -32,7 +33,7 @@ make fmt      # lay out every Snello file with snello fmt
 - **Redis's behavior.** A command answers as Redis answers, its errors word for word; where Larder differs, the README says so.
 - **Never a panic** on what a client sends or a program passes: a value that may be missing is an option, an operation that may fail returns a `Result`.
 - **No recursion** on a path a connection's task runs, since it would give every task a large stack: a tree is walked with a stack of its own.
-- **Measured.** A change made for speed shows its numbers against `main` and against Valkey, on the same machine, named with its system and compilers.
+- **Measured.** A change made for speed shows its numbers against `main` and against Valkey, on the same machine, named with its system and compilers, and [docs/benchmarks.md](docs/benchmarks.md) is updated when a row changes, the rows Larder loses first.
 - **The style** is Snello's: [chapter 27 of its book](https://github.com/snello-lang/snello/blob/main/_docs/book/27-writing-snello.md). Constants at the top of a file, each struct followed by its methods, exported before unexported, names in full words, and `make fmt` before every commit. Every `.snello` file starts with the license header.
 
 ## Commits and pull requests

@@ -1,0 +1,107 @@
+// Copyright (c) 2026 Arsene Gandote
+// Use of this source code is governed by the MIT License
+// that can be found in the LICENSE file.
+
+package larder
+
+import "expect"
+
+// The star groups of the deepest pattern Redis matches, and one more.
+const deepestStars = 1000
+
+// A case of the matcher: a pattern, a subject, and Redis's answer.
+struct patternCase {
+	pattern string
+	subject string
+	matches bool
+}
+
+// The matcher answers as Redis's stringmatchlen answers, each case
+// worked out from its code: plain bytes, ?, *, classes, escapes, and
+// the corners, an empty subject, a class left open, a range written
+// backwards, a ] that ends a range, a lone [ that is an empty class,
+// trailing stars after the subject is used up.
+func TestMatchPattern() {
+	cases := []patternCase{
+		patternCase{pattern: "", subject: "", matches: true},
+		patternCase{pattern: "*", subject: "", matches: false},
+		patternCase{pattern: "", subject: "a", matches: false},
+		patternCase{pattern: "*", subject: "anything", matches: true},
+		patternCase{pattern: "news.*", subject: "news.sport", matches: true},
+		patternCase{pattern: "news.*", subject: "news.", matches: true},
+		patternCase{pattern: "news.*", subject: "new", matches: false},
+		patternCase{pattern: "h?llo", subject: "hello", matches: true},
+		patternCase{pattern: "h?llo", subject: "hllo", matches: false},
+		patternCase{pattern: "h*llo", subject: "hllo", matches: true},
+		patternCase{pattern: "h*llo", subject: "heeeello", matches: true},
+		patternCase{pattern: "a**b", subject: "ab", matches: true},
+		patternCase{pattern: "a*", subject: "a", matches: true},
+		patternCase{pattern: "a*?", subject: "a", matches: false},
+		patternCase{pattern: "*a*b*", subject: "xaybz", matches: true},
+		patternCase{pattern: "*a*b", subject: "xaybz", matches: false},
+		patternCase{pattern: "h[ae]llo", subject: "hallo", matches: true},
+		patternCase{pattern: "h[ae]llo", subject: "hillo", matches: false},
+		patternCase{pattern: "h[^e]llo", subject: "hallo", matches: true},
+		patternCase{pattern: "h[^e]llo", subject: "hello", matches: false},
+		patternCase{pattern: "h[a-b]llo", subject: "hbllo", matches: true},
+		patternCase{pattern: "h[b-a]llo", subject: "hallo", matches: true},
+		patternCase{pattern: "h[a-b]llo", subject: "hcllo", matches: false},
+		patternCase{pattern: "[\\]]", subject: "]", matches: true},
+		patternCase{pattern: "[a-]", subject: "a", matches: true},
+		patternCase{pattern: "[a-]", subject: "_", matches: true},
+		patternCase{pattern: "[a-]", subject: "-", matches: false},
+		patternCase{pattern: "[abc", subject: "b", matches: true},
+		patternCase{pattern: "[abc", subject: "bx", matches: false},
+		patternCase{pattern: "[", subject: "[", matches: false},
+		patternCase{pattern: "[", subject: "a", matches: false},
+		patternCase{pattern: "[^", subject: "a", matches: true},
+		patternCase{pattern: "[]", subject: "]", matches: false},
+		patternCase{pattern: "\\*", subject: "*", matches: true},
+		patternCase{pattern: "\\*", subject: "a", matches: false},
+		patternCase{pattern: "a\\", subject: "a\\", matches: true},
+		patternCase{pattern: "\\?x", subject: "?x", matches: true},
+		patternCase{pattern: "\\?x", subject: "ax", matches: false},
+		patternCase{pattern: "?", subject: "", matches: false},
+		patternCase{pattern: "a*b*c", subject: "abbbc", matches: true},
+		patternCase{pattern: "a*b*c", subject: "abbbcx", matches: false},
+	}
+
+	for _, c := range cases {
+		got := MatchPattern(c.pattern.Bytes(), c.subject.Bytes())
+
+		if got != c.matches {
+			expect.Failf("MatchPattern(%q, %q) = %v, want %v", ref c.pattern, ref c.subject, ref got, ref c.matches)
+		}
+	}
+}
+
+// A pattern of a thousand star groups matches; one of a thousand and
+// one, each with a byte after it, is refused, as Redis refuses a match
+// that goes deeper than its bound.
+func TestMatchPatternDepth() {
+	expect.True(MatchPattern(ref starGroups(deepestStars), ref subjectOf(deepestStars)))
+	expect.False(MatchPattern(ref starGroups(deepestStars+1), ref subjectOf(deepestStars+1)))
+}
+
+// starGroups returns a pattern of count groups of a star and an a.
+func starGroups(count int) []byte {
+	pattern := []byte{}
+
+	for i := 0; i < count; i++ {
+		pattern.Push('*')
+		pattern.Push('a')
+	}
+
+	return pattern
+}
+
+// subjectOf returns count bytes a.
+func subjectOf(count int) []byte {
+	subject := []byte{}
+
+	for i := 0; i < count; i++ {
+		subject.Push('a')
+	}
+
+	return subject
+}

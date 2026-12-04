@@ -5,8 +5,9 @@
 # Every package of the module is checked and tested, and the server
 # built, on each pull request, never on a push to main, which takes
 # changes through a pull request held up to date with it, with the
-# Snello release SNELLO_VERSION names, installed as a developer
-# installs it; the runners' own clang builds through it. Linux on both
+# Snello release SNELLO_VERSION names, the least Larder runs on, which
+# snello.mod names too, installed as a developer installs it; the
+# runners' own clang builds through it. Linux on both
 # processors and macOS on arm64. A maintainer may also start a run by
 # hand from the Actions tab, to test main as it is, which the README's
 # badge then shows. A newer Snello is taken by raising SNELLO_VERSION
@@ -24,7 +25,7 @@ permissions:
   contents: read
 
 env:
-  SNELLO_VERSION: 0.1.0-beta.1
+  SNELLO_VERSION: 0.1.0-beta.3
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}

@@ -1,0 +1,72 @@
+// Copyright (c) 2026 Arsene Gandote
+// Use of this source code is governed by the MIT License
+// that can be found in the LICENSE file.
+
+package main
+
+import (
+	"expect"
+	"net"
+	"strconv"
+	"sync"
+	"time"
+
+	"larder"
+)
+
+// The host the test's server listens on, a port the system picks, and
+// the depth of the test's pipeline and how many it sends.
+const testAddress = "127.0.0.1:0"
+const testHost = "127.0.0.1"
+const testPipeline = 4
+const testBatches = 3
+
+// A counter is the test's server: it answers each PUBLISH with how many
+// it has had.
+struct counter impl larder.Handler<()> {
+	published sync.Arc<sync.Counter>
+}
+
+func (c ref counter) ServeRESP(conn mut larder.Conn<()>, cmd ref larder.Command) {
+	conn.WriteInt(c.published.Get().Add(1))
+}
+
+// A pipeline is the PUBLISH commands of the options, one after another.
+func TestBatchOf() {
+	options := Options{Host: testHost.Clone(), Port: 1, Connections: 1, Pipeline: 2, Requests: 2, Channel: "news".Clone(), Message: "hi".Clone()}
+	one := "*3\r\n$7\r\nPUBLISH\r\n$4\r\nnews\r\n$2\r\nhi\r\n"
+
+	expect.EqualText(batchOf(ref options).Text(), ref (one + one))
+}
+
+// A publisher sends its batches and reads every reply, and the server
+// sees every command.
+func TestPublish() {
+	published := sync.NewArc(sync.NewCounter(0))
+	server := larder.NewServer<counter, ()>(testAddress, counter{published: published.Clone()})
+	spawn serve(server.Clone())
+
+	for server.Addr().IsNone() {
+		time.Sleep(time.Millisecond)
+	}
+
+	addr := expect.IsSome(server.Addr())
+	_, port := expect.IsOk(net.SplitHostPort(ref addr))
+	options := Options{Host: testHost.Clone(), Port: expect.IsOk(strconv.Atoi(port)), Connections: 1, Pipeline: testPipeline, Requests: testPipeline * testBatches, Channel: "news".Clone(), Message: "hi".Clone()}
+	conn := expect.IsOk(net.Dial(testHost, options.Port))
+	failed := sync.NewArc(sync.NewCounter(0))
+	done := sync.NewWaitGroup()
+	_ = done.Add(1)
+
+	publish(conn, batchOf(ref options), testBatches, testPipeline, failed.Clone(), done.Clone())
+
+	expect.Equal(ref failed.Get().Load(), ref 0)
+	expect.Equal(ref published.Get().Load(), ref (testPipeline * testBatches))
+	expect.Equal(ref rate(10, time.Second), ref 10)
+	_ = expect.IsOk(server.Close())
+}
+
+// serve serves the test's server until it is closed.
+func serve(server larder.Server<counter, ()>) {
+	_ = server.ListenAndServe()
+}

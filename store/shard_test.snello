@@ -6,6 +6,7 @@ package store
 
 import (
 	"expect"
+	"hash/maphash"
 	"strconv"
 	"time"
 )
@@ -14,64 +15,66 @@ import (
 // the sweep looks at.
 const manyKeys = 100
 
-// A key is among the expiring while it has a deadline, and leaves them
-// when it loses it or is taken out.
-func TestShardTrack() {
-	s := newShard()
-	s.put("k".Bytes(), entry{value: text("v".Bytes().Clone()), deadline: 50})
-	expect.True(s.expiring.Contains("k"))
+// A key is among those with a deadline while it has one, and leaves
+// them when it loses it or is taken out.
+func TestShardDeadlines() {
+	s := newShard(maphash.MakeSeed())
+	place := put(mut s, "k", 50)
+	expect.True(s.deadlines.Contains("k"))
+	expect.Equal(ref s.deadlineAt(place), ref i64(50))
 
-	s.track("k".Bytes(), noDeadline)
-	expect.False(s.expiring.Contains("k"))
+	s.setDeadline(place, noDeadline)
+	expect.False(s.deadlines.Contains("k"))
+	expect.Equal(ref s.deadlineAt(place), ref noDeadline)
 
-	s.put("k".Bytes(), entry{value: text("v".Bytes().Clone()), deadline: 50})
-	_ = expect.IsSome(s.remove("k".Bytes()))
-	expect.False(s.expiring.Contains("k"))
-	expect.False(s.keys.Contains("k"))
+	s.setDeadline(place, 70)
+	expect.True(s.remove("k".Bytes(), hashOf(ref s, "k")))
+	expect.False(s.deadlines.Contains("k"))
+	expect.Equal(ref s.table.keys.count, ref 0)
 }
 
 // A key past its deadline is not live, and a write's lookup takes it
 // out.
 func TestShardLive() {
 	c := clock{start: time.Now()}
-	s := newShard()
-	s.put("past".Bytes(), entry{value: text("v".Bytes().Clone()), deadline: 1})
-	s.put("kept".Bytes(), entry{value: text("v".Bytes().Clone()), deadline: noDeadline})
+	s := newShard(maphash.MakeSeed())
+	_ = put(mut s, "past", 1)
+	_ = put(mut s, "kept", noDeadline)
 
-	expect.True(s.live("past".Bytes(), c).IsNone())
-	expect.True(s.live("kept".Bytes(), c).IsSome())
+	expect.True(s.live("past".Bytes(), hashOf(ref s, "past"), c).IsNone())
+	expect.True(s.live("kept".Bytes(), hashOf(ref s, "kept"), c).IsSome())
 
-	expect.True(s.liveMut("past".Bytes(), c).IsNone())
-	expect.False(s.keys.Contains("past"))
+	expect.True(s.liveMut("past".Bytes(), hashOf(ref s, "past"), c).IsNone())
+	expect.True(s.table.find("past".Bytes(), hashOf(ref s, "past")).IsNone())
 }
 
 // A sweep goes on looking while more than a quarter of what it looked
 // at was past, so it takes out every key of a shard whose keys are all
 // past, and stops after one round when few are.
 func TestShardSweep() {
-	s := newShard()
+	s := newShard(maphash.MakeSeed())
 	for i := 0; i < manyKeys; i++ {
-		s.put(strconv.Itoa(i).Bytes(), entry{value: text("v".Bytes().Clone()), deadline: 1})
+		_ = put(mut s, ref strconv.Itoa(i), 1)
 	}
 
 	expect.Equal(ref s.sweep(2), ref manyKeys)
-	expect.Equal(ref len(s.keys), ref 0)
-	expect.Equal(ref len(s.expiring), ref 0)
+	expect.Equal(ref s.table.keys.count, ref 0)
+	expect.Equal(ref len(s.deadlines), ref 0)
 
 	for i := 0; i < manyKeys; i++ {
-		s.put(strconv.Itoa(i).Bytes(), entry{value: text("v".Bytes().Clone()), deadline: 1000})
+		_ = put(mut s, ref strconv.Itoa(i), 1000)
 	}
 
 	expect.Equal(ref s.sweep(2), ref 0)
-	expect.Equal(ref len(s.keys), ref manyKeys)
+	expect.Equal(ref s.table.keys.count, ref manyKeys)
 }
 
 // The sweep's walk goes on from where it stopped, and goes round to the
 // first key past the last.
 func TestShardCollectPast() {
-	s := newShard()
+	s := newShard(maphash.MakeSeed())
 	for i := 0; i < sweepSample+5; i++ {
-		s.put(strconv.Itoa(i).Bytes(), entry{value: text("v".Bytes().Clone()), deadline: 1000})
+		_ = put(mut s, ref strconv.Itoa(i), 1000)
 	}
 
 	expect.Equal(ref s.collectPast(2), ref sweepSample)
@@ -80,4 +83,51 @@ func TestShardCollectPast() {
 	expect.Equal(ref s.collectPast(2), ref sweepSample)
 	expect.True(s.cursor < sweepSample)
 	expect.Empty(ref s.past)
+}
+
+// A value of the old one's length is written in place, and one of
+// another length moves the key to a new block; either way the key and
+// its new value read back.
+func TestShardWriteText() {
+	s := newShard(maphash.MakeSeed())
+	place := put(mut s, "key", noDeadline)
+	before := s.table.keys.handles[place]
+
+	s.writeText(place, "w".Bytes())
+	expect.EqualText(expect.IsOk(s.textAt(place)).Text(), "w")
+	expect.Equal(ref s.table.keys.handles[place], ref before)
+
+	s.writeText(place, "longer".Bytes())
+	expect.EqualText(expect.IsOk(s.textAt(place)).Text(), "longer")
+	expect.EqualText(s.table.key(place).Text(), "key")
+	expect.NotEqual(ref s.table.keys.handles[place], ref before)
+
+	expect.Equal(ref expect.IsOk(s.appendText(place, "!".Bytes())), ref 7)
+	expect.EqualText(expect.IsOk(s.textAt(place)).Text(), "longer!")
+}
+
+// A key that holds a sorted set has no string, and its set is the
+// shard's; writing a string over it lets the set go.
+func TestShardSortedKind() {
+	s := newShard(maphash.MakeSeed())
+	place := s.insertSet("z".Bytes(), hashOf(ref s, "z"))
+
+	expect.True(s.kindAt(place) == Sorted)
+	expect.True(expect.IsErr(s.textAt(place)) == WrongKind)
+	expect.Equal(ref expect.IsOk(s.setAt(place)).Len(), ref 0)
+
+	s.writeText(place, "v".Bytes())
+	expect.True(s.kindAt(place) == Text)
+	expect.False(s.sets.Contains("z"))
+}
+
+// put gives the shard key, holding "v", with deadline, and returns its
+// place.
+func put(s mut shard, key ref string, deadline i64) int {
+	return s.insert(key.Bytes(), hashOf(s, key), "v".Bytes(), false, deadline)
+}
+
+// hashOf returns the hash the shard's table files key under.
+func hashOf(s ref shard, key ref string) u64 {
+	return maphash.Bytes(s.table.keys.seed, key.Bytes())
 }

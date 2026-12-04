@@ -74,20 +74,6 @@ func TestSetExpiry() {
 	expect.False(keys.Exists("short".Bytes()))
 }
 
-// A value written over a buffer not much larger reuses it, and one much
-// smaller is given a buffer of its own.
-func TestOverwrite() {
-	e := entry{value: text("abcdef".Bytes().Clone()), deadline: noDeadline}
-
-	e.overwrite("xyz".Bytes())
-	expect.EqualText(expect.IsOk(e.value.text()).Text(), "xyz")
-
-	large := make([]byte, 1000)
-	e.overwrite(ref large)
-	e.overwrite("small".Bytes())
-	expect.True(cap(expect.IsOk(e.value.text())) < len(large))
-}
-
 // GetDelete returns the value and takes the key out.
 func TestGetDelete() {
 	keys := New(4)

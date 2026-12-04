@@ -73,82 +73,86 @@ enum Lifetime impl Copy, Eq {
 
 // Delete takes key out, and reports whether it was there.
 func (s ref Store) Delete(key ref []byte) bool {
-	guard := s.shardOf(key).Write()
+	lock, hash := s.locate(key)
+	guard := lock.Write()
 	shard := guard.Get()
-	shard.dropIfPast(key, s.clock)
+	place := shard.liveMut(key, hash, s.clock) ?? return false
 
-	return shard.remove(key).IsSome()
+	shard.removeAt(place)
+	return true
 }
 
 // Exists reports whether key is there.
 func (s ref Store) Exists(key ref []byte) bool {
-	guard := s.shardOf(key).Read()
-	return guard.Get().live(key, s.clock).IsSome()
+	lock, hash := s.locate(key)
+	guard := lock.Read()
+	return guard.Get().live(key, hash, s.clock).IsSome()
 }
 
 // KindOf returns what key holds, or None when it is missing.
 func (s ref Store) KindOf(key ref []byte) Kind? {
-	guard := s.shardOf(key).Read()
-	found := guard.Get().live(key, s.clock)?
+	lock, hash := s.locate(key)
+	guard := lock.Read()
+	held := guard.Get()
+	place := held.live(key, hash, s.clock)?
 
-	return match found.value {
-		text(_) => Some(Text),
-		sorted(_) => Some(Sorted),
-	}
+	return Some(held.kindAt(place))
 }
 
 // Expire makes key expire after d, as options let it, and reports
 // whether it did: false for a key that is missing or that options keep
 // from changing. A d of zero or less takes the key out at once.
 func (s ref Store) Expire(key ref []byte, d time.Duration, options ExpireOptions) bool {
-	guard := s.shardOf(key).Write()
+	lock, hash := s.locate(key)
+	guard := lock.Write()
 	shard := guard.Get()
-	found := shard.liveMut(key, s.clock) ?? return false
+	place := shard.liveMut(key, hash, s.clock) ?? return false
 
 	now := s.clock.now()
 	deadline := deadlineAfter(now, d)
-	if !options.allows(found.deadline, deadline) {
+
+	if !options.allows(shard.deadlineAt(place), deadline) {
 		return false
 	}
 
 	if deadline <= now {
-		_ = shard.remove(key)
+		shard.removeAt(place)
 		return true
 	}
 
-	found.deadline = deadline
-	shard.track(key, deadline)
-
+	shard.setDeadline(place, deadline)
 	return true
 }
 
 // Persist takes key's expiry away, and reports whether it had one.
 func (s ref Store) Persist(key ref []byte) bool {
-	guard := s.shardOf(key).Write()
+	lock, hash := s.locate(key)
+	guard := lock.Write()
 	shard := guard.Get()
-	found := shard.liveMut(key, s.clock) ?? return false
+	place := shard.liveMut(key, hash, s.clock) ?? return false
 
-	if found.deadline == noDeadline {
+	if shard.deadlineAt(place) == noDeadline {
 		return false
 	}
 
-	found.deadline = noDeadline
-	shard.track(key, noDeadline)
-
+	shard.setDeadline(place, noDeadline)
 	return true
 }
 
 // Remaining returns how long key has left, the clock read once, so that
 // a key alive when it is looked at is never told missing.
 func (s ref Store) Remaining(key ref []byte) Lifetime {
-	guard := s.shardOf(key).Read()
-	found := guard.Get().keys.Get(key.Text()) ?? return Missing
+	lock, hash := s.locate(key)
+	guard := lock.Read()
+	held := guard.Get()
+	place := held.table.find(key, hash) ?? return Missing
+	deadline := held.deadlineAt(place)
 
-	if found.deadline == noDeadline {
+	if deadline == noDeadline {
 		return Forever
 	}
 
-	left := found.deadline - s.clock.now()
+	left := deadline - s.clock.now()
 
 	if left <= 0 {
 		return Missing

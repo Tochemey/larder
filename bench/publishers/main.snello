@@ -1,0 +1,157 @@
+// Copyright (c) 2026 Arsene Gandote
+// Use of this source code is governed by the MIT License
+// that can be found in the LICENSE file.
+
+// Publishers is the benchmark's client of publishers: it opens
+// connections to a server, each sending PUBLISH commands to one
+// channel in pipelines of a given depth, as valkey-benchmark's -c and
+// -P do, reads every reply, and prints how many it sent and how long
+// they took, and the rate.
+//
+//	publishers --host 127.0.0.1 --connections 50 --pipeline 16 --requests 2000000
+package main
+
+import (
+	"cli"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"sync"
+	"time"
+
+	"larder"
+)
+
+// How much a connection reads at a time.
+const readSize = 64 * 1024
+
+// The status the program ends with when a connection fails.
+const failedStatus = 1
+
+// The elements of a PUBLISH command.
+const publishLength = 3
+
+// The byte that ends a reply's line.
+const lineEnd byte = '\n'
+
+// What the client says of a count of connections or a pipeline below
+// one.
+const notPositiveText = "--connections and --pipeline are one or more"
+
+// What a connection the server ends before its replies says.
+const endedText = "the server ended the connection before it answered"
+
+// Options is the client's command line.
+struct Options @cli.Help("Publishers for Larder's benchmark: connections that send PUBLISH in pipelines.") {
+	Host        string = "127.0.0.1" @cli.Help("the server's host")
+	Port        int    = 6379        @cli.Short('p') @cli.Help("the server's port")
+	Connections int    = 50          @cli.Short('c') @cli.Help("how many connections publish")
+	Pipeline    int    = 16          @cli.Short('P') @cli.Help("how many commands a connection sends before it reads their replies")
+	Requests    int    = 2000000     @cli.Short('n') @cli.Help("how many PUBLISH commands all the connections send")
+	Channel     string = "news"      @cli.Help("the channel published to")
+	Message     string = "hello"     @cli.Help("the message published")
+}
+
+func main() {
+	options := match cli.Parse<Options>(ref os.Args) {
+		Ok(parsed) => parsed,
+		Err(mistake) => {
+			mistake.Exit()
+			return
+		},
+	}
+
+	if options.Connections < 1 || options.Pipeline < 1 {
+		fmt.Fprintln(mut os.Stderr(), "publishers:", notPositiveText)
+		os.Exit(failedStatus)
+		return
+	}
+
+	batch := batchOf(ref options)
+	done := sync.NewWaitGroup()
+	failed := sync.NewArc(sync.NewCounter(0))
+	each := options.Requests / options.Connections
+	start := time.Now()
+
+	for i := 0; i < options.Connections; i++ {
+		conn := net.Dial(ref options.Host, options.Port) ?? {
+			fmt.Fprintln(mut os.Stderr(), "publishers: cannot connect")
+			os.Exit(failedStatus)
+			return
+		}
+
+		_ = done.Add(1)
+		spawn publish(conn, batch.Clone(), each/options.Pipeline, options.Pipeline, failed.Clone(), done.Clone())
+	}
+
+	done.Wait()
+	took := time.Since(start)
+
+	if failed.Get().Load() > 0 {
+		fmt.Fprintln(mut os.Stderr(), "publishers:", failed.Get().Load(), "connections failed")
+		os.Exit(failedStatus)
+	}
+
+	sent := each / options.Pipeline * options.Pipeline * options.Connections
+	fmt.Println("published", sent, "in", took.Milliseconds(), "ms,", rate(sent, took), "a second")
+}
+
+// publish sends batches of pipeline commands on conn, reading the
+// pipeline's replies after each, and counts a failure in failed.
+func publish(conn net.Conn, batch []byte, batches int, pipeline int, failed sync.Arc<sync.Counter>, done sync.WaitGroup) {
+	defer done.Done()
+	buffer := make([]byte, readSize)
+
+	for i := 0; i < batches; i++ {
+		if conn.Write(ref batch).IsErr() || readLines(mut conn, mut buffer, pipeline).IsErr() {
+			_ = failed.Get().Add(1)
+			return
+		}
+	}
+}
+
+// readLines reads until count replies of one line each have come.
+func readLines(conn mut net.Conn, buffer mut []byte, count int) Result<(), io.Error> {
+	left := count
+
+	for left > 0 {
+		n := conn.Read(buffer)?
+
+		if n == 0 {
+			return Err(io.NewError("read", "", endedText, io.Other))
+		}
+
+		for i := 0; i < n; i++ {
+			if buffer[i] == lineEnd {
+				left--
+			}
+		}
+	}
+
+	return Ok(())
+}
+
+// batchOf returns a pipeline of PUBLISH commands, as the protocol
+// writes them.
+func batchOf(options ref Options) []byte {
+	batch := []byte{}
+
+	for i := 0; i < options.Pipeline; i++ {
+		larder.AppendArray(mut batch, publishLength)
+		larder.AppendBulkString(mut batch, "PUBLISH")
+		larder.AppendBulkString(mut batch, ref options.Channel)
+		larder.AppendBulkString(mut batch, ref options.Message)
+	}
+
+	return batch
+}
+
+// rate returns how many of count happen a second at the pace of took.
+func rate(count int, took time.Duration) int {
+	if took <= 0 {
+		return 0
+	}
+
+	return int(i64(count) * i64(time.Second) / i64(took))
+}

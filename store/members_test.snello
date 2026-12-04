@@ -1,0 +1,125 @@
+// Copyright (c) 2026 Arsene Gandote
+// Use of this source code is governed by the MIT License
+// that can be found in the LICENSE file.
+
+package store
+
+import (
+	"expect"
+	"hash/maphash"
+	"math/rand"
+	"strconv"
+)
+
+// How many changes the member model test makes, how many members it
+// draws from, and how often it checks every member.
+const memberChanges = 60000
+const memberDraws = 5000
+const memberCheckEvery = 5000
+
+// The length of a member longer than a chunk's share for small blocks.
+const largeMemberLength = 5000
+
+// A member store added to, rescored and emptied at random finds each
+// member by its bytes, under the id it was given, with its score, while
+// its blocks are compacted under it.
+func TestMembersAgainstModel() {
+	r := rand.New(seedHigh, seedLow)
+	members := newMemberStore(maphash.MakeSeed())
+	model := map[string]f64{}
+	ids := map[string]u32{}
+
+	for change := 1; change <= memberChanges; change++ {
+		name := strconv.Itoa(r.IntN(memberDraws) ?? 0)
+		score := f64(r.IntN(memberDraws) ?? 0)
+
+		match members.find(name.Bytes()) {
+			Some(id) => {
+				expect.Equal(ref id, expect.IsSome(ids.Get(ref name)))
+
+				if score < f64(memberDraws/2) {
+					members.remove(id)
+					_ = model.Remove(ref name)
+					_ = ids.Remove(ref name)
+				} else {
+					members.setScore(id, score)
+					model.Insert(name.Clone(), score)
+				}
+			},
+			None => {
+				expect.IsNone(model.Get(ref name))
+				ids.Insert(name.Clone(), members.add(name.Bytes(), score))
+				model.Insert(name.Clone(), score)
+			},
+		}
+
+		if change%memberCheckEvery == 0 {
+			checkMembers(ref members, ref model, ref ids)
+		}
+	}
+
+	checkMembers(ref members, ref model, ref ids)
+}
+
+// A member's id is free again once it is taken out, and the next member
+// is given it.
+func TestMemberIdReused() {
+	members := newMemberStore(maphash.MakeSeed())
+	first := members.add("a".Bytes(), 1)
+	second := members.add("b".Bytes(), 2)
+	members.remove(first)
+
+	expect.IsNone(members.find("a".Bytes()))
+	expect.Equal(ref members.add("c".Bytes(), 3), ref first)
+	expect.Equal(ref expect.IsSome(members.find("b".Bytes())), ref second)
+	expect.Equal(ref members.len(), ref 2)
+}
+
+// The empty member and one too long for a chunk are members as any
+// other is.
+func TestMemberEdges() {
+	members := newMemberStore(maphash.MakeSeed())
+	long := []byte{}
+
+	for i := 0; i < largeMemberLength; i++ {
+		long.Push(byte('a' + i%26))
+	}
+
+	empty := members.add([]byte{}, -1.5)
+	large := members.add(ref long, 2.5)
+
+	expect.Equal(ref expect.IsSome(members.find([]byte{})), ref empty)
+	expect.Equal(ref expect.IsSome(members.find(ref long)), ref large)
+	expect.EqualSlice(members.member(large), ref long)
+	expect.True(members.score(empty) == -1.5)
+
+	members.setScore(large, 7.25)
+	expect.True(members.score(large) == 7.25)
+
+	members.remove(large)
+	expect.IsNone(members.find(ref long))
+	expect.Equal(ref members.len(), ref 1)
+}
+
+// A tail keeps the score's bits and the id whole.
+func TestMemberTail() {
+	tail := [memberTail]byte{}
+	writeTail(mut tail[:], -0.0, 0xDEADBEEF)
+
+	expect.Equal(ref idOf(ref tail[:]), ref u32(0xDEADBEEF))
+	expect.True(scoreOf(ref tail[:]) == 0.0)
+	expect.True(1.0/scoreOf(ref tail[:]) < 0)
+}
+
+// checkMembers holds every member the model holds to its id and score,
+// and the store to the model's size.
+func checkMembers(members ref memberStore, model ref map[string]f64, ids ref map[string]u32) {
+	expect.Equal(ref members.len(), ref len(model))
+
+	for name, score := range model {
+		id := expect.IsSome(members.find(name.Bytes()))
+		expect.Equal(ref id, expect.IsSome(ids.Get(name)))
+		expect.True(members.score(id) == *score)
+		expect.EqualSlice(members.member(id), name.Bytes())
+	}
+}

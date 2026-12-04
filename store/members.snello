@@ -1,0 +1,166 @@
+// Copyright (c) 2026 Arsene Gandote
+// Use of this source code is governed by the MIT License
+// that can be found in the LICENSE file.
+
+package store
+
+import (
+	"hash/maphash"
+	"math"
+)
+
+// The bytes of a member's block after the member: its score, then its
+// id.
+const scoreSize = 8
+const idSize = 4
+const memberTail = scoreSize + idSize
+
+// The bits of a byte, which the score's and the id's bytes are shifted
+// by.
+const byteBits = 8
+
+// The members of a sorted set, each kept once: a block of the member's
+// bytes, its score and its id in a block store of the set's own, found by its
+// id, which never changes while it is a member, and by its bytes,
+// through an index of the ids.
+struct memberStore {
+	ids     index
+	data    memberData
+	freeIds []u32
+	scratch []byte     // a block, copied while it moves within the block store
+}
+
+// The blocks of a set's members and where each id's block is now.
+struct memberData impl keySource {
+	blocks    blockStore
+	locations []u32
+}
+
+// newMemberStore returns a store of no members, keyed by seed.
+func newMemberStore(seed maphash.Seed) memberStore {
+	return memberStore{ids: newIndex(seed), data: memberData{blocks: newBlockStore(), locations: []u32{}}, freeIds: []u32{}, scratch: []byte{}}
+}
+
+// len returns the number of members.
+func (m ref memberStore) len() int {
+	return m.ids.count
+}
+
+// find returns the id of member, or None when it is not a member.
+func (m ref memberStore) find(member ref []byte) u32? {
+	place := m.ids.find(member, maphash.Bytes(m.ids.seed, member), ref m.data)?
+	return Some(m.ids.handles[place])
+}
+
+// add makes member, which is not one, a member of score, and returns its
+// id.
+func (m mut memberStore) add(member ref []byte, score f64) u32 {
+	id := m.freeIds.Pop() ?? u32(len(m.data.locations))
+	tail := [memberTail]byte{}
+	writeTail(mut tail[:], score, id)
+	location := m.data.blocks.allocate(0, member, ref tail[:])
+
+	if int(id) == len(m.data.locations) {
+		m.data.locations.Push(location)
+	} else {
+		m.data.locations[int(id)] = location
+	}
+
+	_ = m.ids.put(id, maphash.Bytes(m.ids.seed, member), ref m.data)
+	m.compactStep()
+
+	return id
+}
+
+// remove takes the member of id out.
+func (m mut memberStore) remove(id u32) {
+	member := m.data.keyOf(id)
+	place := m.ids.find(member, maphash.Bytes(m.ids.seed, member), ref m.data) ?? return
+	_ = m.ids.take(place)
+	m.data.blocks.free(m.data.locations[int(id)])
+	m.freeIds.Push(id)
+	m.compactStep()
+}
+
+// member lends the bytes of the member of id.
+func (m ref memberStore) member(id u32) ref []byte {
+	return m.data.keyOf(id)
+}
+
+// score returns the score of the member of id.
+func (m ref memberStore) score(id u32) f64 {
+	return scoreOf(m.data.blocks.value(m.data.locations[int(id)]))
+}
+
+// setScore gives the member of id score, written in place.
+func (m mut memberStore) setScore(id u32, score f64) {
+	tail := [memberTail]byte{}
+	writeTail(mut tail[:], score, id)
+	m.data.blocks.overwrite(m.data.locations[int(id)], ref tail[:])
+}
+
+// compactStep moves a few live blocks out of the first chunk waiting to
+// be compacted, to the chunk being filled, each id pointed at its
+// block's new place.
+func (m mut memberStore) compactStep() {
+	looks := compactLooks
+
+	for moves := 0; moves < compactMoves; moves++ {
+		location, found := m.data.blocks.nextToMove(mut looks) ?? return
+		m.relocate(location, found)
+	}
+}
+
+// relocate moves the live block at location, whose parts are found, to
+// the chunk being filled, and points its id at it.
+func (m mut memberStore) relocate(location u32, found parts) {
+	buffer := replace(mut m.scratch, []byte{})
+	buffer.Clear()
+	buffer.Extend(ref m.data.blocks.chunks[int(location>>offsetBits)][found.keyStart:found.end])
+	memberLength := found.keyEnd - found.keyStart
+	id := idOf(ref buffer[memberLength:])
+
+	m.data.blocks.free(location)
+	m.data.locations[int(id)] = m.data.blocks.allocate(found.flags, ref buffer[0:memberLength], ref buffer[memberLength:])
+	m.scratch = buffer
+}
+
+// keyOf lends the bytes of the member of id, as a keySource.
+func (d ref memberData) keyOf(id u32) ref []byte {
+	return d.blocks.key(d.locations[int(id)])
+}
+
+// writeTail writes a score and an id into tail, the low bytes first.
+func writeTail(tail mut []byte, score f64, id u32) {
+	bits := math.Float64bits(score)
+
+	for i := 0; i < scoreSize; i++ {
+		tail[i] = byte(bits >> u64(byteBits*i))
+	}
+
+	for i := 0; i < idSize; i++ {
+		tail[scoreSize+i] = byte(id >> u32(byteBits*i))
+	}
+}
+
+// scoreOf reads the score a tail holds.
+func scoreOf(tail ref []byte) f64 {
+	bits := u64(0)
+
+	for i := 0; i < scoreSize; i++ {
+		bits |= u64(tail[i]) << u64(byteBits*i)
+	}
+
+	return math.Float64frombits(bits)
+}
+
+// idOf reads the id a tail holds.
+func idOf(tail ref []byte) u32 {
+	id := u32(0)
+
+	for i := 0; i < idSize; i++ {
+		id |= u32(tail[scoreSize+i]) << u32(byteBits*i)
+	}
+
+	return id
+}

@@ -195,13 +195,18 @@ func readServerCommand(input ref []byte, at int, p mut layout) step {
 // readMultibulk reads the array of bulk strings at input[at:], each
 // bulk's span added to p, and the command's entry once all are read.
 // keepEmpty takes an array of none as a command of no argument, as
-// ReadNextCommand does; a server refuses one.
+// ReadNextCommand does; a server skips an array of none, or of a count
+// below none, as Redis skips it, with no command and no error.
 func readMultibulk(input ref []byte, at int, p mut layout, keepEmpty bool) step {
 	headerEnd := findLineFeed(input, at+1) ?? return longLine(input, at, tooBigMultibulkText)
 	count := readLength(input, at+1, headerEnd) ?? return Bad(protocolError(invalidMultibulkLengthText))
 
-	if count > maxArrayLength || count < 0 || (count == 0 && !keepEmpty) {
+	if count > maxArrayLength || (count < 0 && keepEmpty) {
 		return Bad(protocolError(invalidMultibulkLengthText))
+	}
+
+	if count <= 0 && !keepEmpty {
+		return Read(headerEnd + 1)
 	}
 
 	first := len(p.spans)
@@ -477,20 +482,20 @@ func readLength(input ref []byte, from int, lineFeedAt int) int? {
 	return readDecimal(input[from : lineFeedAt-1])
 }
 
-// readDecimal reads text as a decimal number with an optional sign, or
-// None when it is not one or has more than maxLengthDigits digits.
+// readDecimal reads text as a decimal number, as Redis reads a length:
+// an optional minus sign, then digits with no leading zero, "0" alone
+// the only zero, so "+1", "01" and "-0" are not numbers; None when it
+// is not one or has more than maxLengthDigits digits.
 func readDecimal(text ref []byte) int? {
-	i := 0
-	negative := false
-
-	if len(text) > 0 && (text[0] == minusSign || text[0] == plusSign) {
-		negative = text[0] == minusSign
-		i = 1
+	if len(text) == 1 && text[0] == '0' {
+		return Some(0)
 	}
 
+	negative := len(text) > 0 && text[0] == minusSign
+	i := if negative { 1 } else { 0 }
 	digits := len(text) - i
 
-	if digits == 0 || digits > maxLengthDigits {
+	if digits == 0 || digits > maxLengthDigits || text[i] < '1' || text[i] > '9' {
 		return None
 	}
 

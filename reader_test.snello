@@ -76,7 +76,7 @@ func TestReaderFailures() {
 	expect.True(failure.Kind() == Stream)
 	expect.True(expect.IsSome(failure.Cause()).Kind() == io.Reset)
 
-	bad := NewReader(trickleOf("PING\r\n*0\r\n", 100, false))
+	bad := NewReader(trickleOf("PING\r\n*x\r\n", 100, false))
 	expect.EqualText(ref renderCommand(ref expect.IsOk(bad.ReadCommand())), "PING")
 	expect.Equal(ref expect.IsErr(bad.ReadCommand()).Error(), "Protocol error: invalid multibulk length")
 }

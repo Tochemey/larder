@@ -11,14 +11,17 @@ Larder is an in-memory data store that speaks Redis's protocol, written in [Snel
 - **Every core.** Each connection is a task of its own, so commands are read, run and answered on every core at once, and the keys are spread over shards, each under its own lock.
 - **No collector.** Snello frees memory where its owner ends, so no pause grows with the size of the store.
 - **No copies.** A command's arguments are lent from the bytes read, and a value is written into its reply under the shard's lock; the compiler refuses a handler that would keep either past its call.
-- **Sorted sets on a B-tree** that counts its items, so a rank and a range by rank take time logarithmic in the set's size.
+- **Sorted sets on a B-tree** that counts its items, Larder's own, so a member's rank, and where a range by rank starts, are found in time logarithmic in the set's size, the range then read in order.
+
+## The name
+
+A larder is the cool store room beside a kitchen where food is kept ready to hand: provisions are put in, taken out at once when the cook needs them, and put back. The word comes through Old French *lardier*, a store for bacon, from *lard*. Larder keeps data the same way: in memory, ready to be taken out at once, as a data store that speaks Redis's protocol is for.
 
 ## Running the server
 
-Larder is built with Snello 0.1.0-beta.1 and `clang`:
+Larder is built with Snello, 0.1.0-beta.3 or later. [Install Snello](https://github.com/snello-lang/snello#install) first, then build the server and run it:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/snello-lang/snello/main/release/install.sh | SNELLO_VERSION=0.1.0-beta.1 sh
 git clone https://github.com/Tochemey/larder
 cd larder
 make build
@@ -41,15 +44,28 @@ Options:
 
 Larder has no password and no TLS: keep it on the loopback address, a private network or a Unix socket. Ctrl-C or `SIGTERM` closes every connection and ends it.
 
+### Performance
+
+Measured against Valkey 9.1 on one machine, with the same clients and commands:
+
+- **Memory.** A key with a 32-byte value takes 58 bytes, where Valkey takes 80.
+- **`SET` and `GET` on four cores.** 5.6M and 6.3M a second, where Valkey answers 2.7M and 3.8M with four I/O threads.
+- **Sorted sets.** 2.3 times as many `ZSCORE`s and 4 times as many `ZRANK`s.
+- **Publish.** A `PUBLISH` to 50 subscribers runs 443K times a second, where Valkey's runs 156K.
+- **Where Valkey is ahead.** `GET` on one core, 2.5M a second to Larder's 2.3M, the memory of an idle connection, 3.7 KB to Larder's 9.4 KB, and the CPU a published message costs.
+
+[docs/benchmarks.md](docs/benchmarks.md) has every row, with the machine and the commands.
+
 ### Commands
 
 | Group | Commands |
 |---|---|
-| connection | `PING`, `ECHO`, `QUIT`, `SELECT 0`, `CLIENT SETNAME`, `GETNAME` and `SETINFO` |
+| connection | `PING`, `ECHO`, `QUIT`, `SELECT 0`, `CLIENT SETNAME`, `GETNAME` and `SETINFO`, `RESET` |
 | strings | `GET`, `SET` with `NX`, `XX`, `GET`, `EX`, `PX`, `EXAT`, `PXAT` and `KEEPTTL`, `SETNX`, `GETDEL`, `MGET`, `MSET`, `APPEND`, `STRLEN`, `INCR`, `DECR`, `INCRBY`, `DECRBY` |
 | keys | `DEL`, `EXISTS`, `EXPIRE` and `PEXPIRE` with `NX`, `XX`, `GT` and `LT`, `TTL`, `PTTL`, `PERSIST`, `TYPE`, `DBSIZE`, `FLUSHALL`, `FLUSHDB` |
 | sorted sets | `ZADD` with `NX`, `XX`, `GT`, `LT`, `CH` and `INCR`, `ZINCRBY`, `ZREM`, `ZSCORE`, `ZRANK` with `WITHSCORE`, `ZCARD`, `ZRANGE` by rank with `WITHSCORES` |
 | server | `INFO`, `CONFIG GET`, `COMMAND COUNT` and `DOCS` |
+| pub/sub | `SUBSCRIBE`, `PSUBSCRIBE`, `SSUBSCRIBE`, `UNSUBSCRIBE`, `PUNSUBSCRIBE`, `SUNSUBSCRIBE`, `PUBLISH`, `SPUBLISH`, `PUBSUB CHANNELS`, `NUMSUB`, `NUMPAT`, `SHARDCHANNELS`, `SHARDNUMSUB` and `HELP` |
 
 Replies and errors are Redis's, word for word. Where Larder differs from Redis:
 
@@ -57,7 +73,8 @@ Replies and errors are Redis's, word for word. Where Larder differs from Redis:
 - `ZRANGE` takes no `BYSCORE`, `BYLEX`, `REV` or `LIMIT`, and `CONFIG GET` takes a setting's name or `*`, not other patterns.
 - An expiry longer than about 292 years is held to 292 years, the longest a Snello duration is.
 - There is one database, and nothing is saved to disk.
-- Publish and subscribe are not there yet: they wait for Snello's `net` to split a connection into its two directions, [snello-lang/snello#249](https://github.com/snello-lang/snello/issues/249).
+- A subscriber that does not read is dropped once a write to it is not done within ten seconds, and a publisher may wait that long on it, once. Redis holds up to 32 MiB for such a subscriber and never waits. Once dropped, it is sent nothing more and counted no more; its connection is closed at its next command, when the client closes it, or within a minute.
+- A message published while a subscriber runs a batch of commands may come between two of their answers, where Redis runs a client's pipeline with nothing between. Two messages published at once to a connection subscribed to a channel and to a pattern that matches it may come as both messages and then both pattern messages, where Redis sends each message's pair together. Larder runs every connection at once, on every core.
 
 ## Using the library
 
@@ -86,6 +103,22 @@ func (e ref echo) ServeRESP(conn mut larder.Conn<()>, cmd ref larder.Command) {
 
 func main() {
 	_ = larder.ListenAndServe(":6380", echo{})
+}
+```
+
+A `PubSub` gives a server Redis's publish and subscribe: its handler hands `SUBSCRIBE` and the like to it, and `PUBLISH` sends to every subscriber of a channel or of a pattern that matches it.
+
+```go
+struct broker impl larder.Handler<()> {
+	pubsub larder.PubSub
+}
+
+func (b ref broker) ServeRESP(conn mut larder.Conn<()>, cmd ref larder.Command) {
+	match {
+		cmd.Is("subscribe") => b.pubsub.Subscribe(conn, cmd),
+		cmd.Is("publish") => conn.WriteInt(b.pubsub.Publish(conn, cmd.Arg(1) ?? "".Bytes(), cmd.Arg(2) ?? "".Bytes())),
+		_ => conn.WriteError("ERR unknown command"),
+	}
 }
 ```
 

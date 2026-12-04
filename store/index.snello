@@ -1,0 +1,200 @@
+// Copyright (c) 2026 Arsene Gandote
+// Use of this source code is governed by the MIT License
+// that can be found in the LICENSE file.
+
+package store
+
+import (
+	"encoding/binary"
+	"hash/maphash"
+	"math/bits"
+)
+
+// The slots of a group, which a probe compares at once, and the control
+// bytes of a slot that holds no key and of one whose key was taken out;
+// a full slot's control byte is the top seven bits of its key's hash.
+const groupSize = 8
+const emptyControl byte = 0xFF
+const removedControl byte = 0x80
+
+// The bits of a hash that choose a slot start above the ones that choose
+// a shard, at most the twelve 4096 shards take, and its tag is its top
+// seven.
+const slotShift u64 = 16
+const tagShift u64 = 57
+
+// An index fills to seven eighths of its slots, those whose key was
+// taken out counted, before it grows to twice its size, or is rebuilt
+// in place of its taken-out slots when they are a quarter of it or
+// more.
+const loadNumerator = 7
+const loadDenominator = 8
+const removedShare = 4
+
+// The words a group's control bytes are compared with: a byte of each
+// value, and the bytes' top bits.
+const lowBits u64 = 0x0101010101010101
+const highBits u64 = 0x8080808080808080
+
+// A keySource lends the key a handle names: the keyspace's block store by a
+// block's location, a sorted set's members by a member's id.
+trait keySource {
+	func (s ref Self) keyOf(handle u32) ref []byte
+}
+
+// An index finds a handle by its key's bytes, in the Swiss table's
+// design: a control byte a slot beside the slot's handle, a power of two
+// of them, groups of eight read as one word, and the groups probed in
+// triangular order, which reaches every one. The keys are where the
+// handles name them, in a keySource, each hashed by maphash under the
+// index's seed.
+struct index {
+	control []byte
+	handles []u32
+	count   int          // the keys held
+	removed int          // the slots whose key was taken out, not yet free again
+	seed    maphash.Seed
+}
+
+// newIndex returns an index of one group, empty.
+func newIndex(seed maphash.Seed) index {
+	return index{control: emptyControls(groupSize), handles: make([]u32, groupSize), count: 0, removed: 0, seed: seed}
+}
+
+// find returns the place of key, whose hash is hash, its handle's keys
+// in source, or None when the index does not hold it.
+func (x ref index) find<S: keySource>(key ref []byte, hash u64, source ref S) int? {
+	groups := len(x.control) / groupSize
+	tag := u8(hash >> tagShift)
+	group := int(hash>>slotShift) & (groups - 1)
+
+	for step := 1; step <= groups; step++ {
+		word := x.group(group)
+		candidates := matchByte(word, tag)
+
+		for candidates != 0 {
+			place := group*groupSize + bits.TrailingZeros64(candidates)/groupSize
+			candidates &= candidates - 1
+
+			if x.control[place] == tag && sameBytes(source.keyOf(x.handles[place]), key) {
+				return Some(place)
+			}
+		}
+
+		if matchEmpty(word) != 0 {
+			return None
+		}
+
+		group = (group + step) & (groups - 1)
+	}
+
+	return None
+}
+
+// put puts handle, whose key the index does not hold and hashes to
+// hash, in a free slot, growing the index first when it is full, its
+// keys in source, and returns its place.
+func (x mut index) put<S: keySource>(handle u32, hash u64, source ref S) int {
+	if (x.count+x.removed+1)*loadDenominator > len(x.control)*loadNumerator {
+		x.rebuild(source)
+	}
+
+	place := x.freePlace(hash)
+
+	if x.control[place] == removedControl {
+		x.removed--
+	}
+
+	x.control[place] = u8(hash >> tagShift)
+	x.handles[place] = handle
+	x.count++
+
+	return place
+}
+
+// take takes the handle at place out and returns it; the place is marked
+// taken out, so that a probe goes on past it.
+func (x mut index) take(place int) u32 {
+	x.control[place] = removedControl
+	x.count--
+	x.removed++
+
+	return x.handles[place]
+}
+
+// rebuild gives the index room for one more key: twice the slots, or the
+// same number when taken-out slots fill a quarter of it or more, each
+// handle put at its place by its key's hash, read in source.
+func (x mut index) rebuild<S: keySource>(source ref S) {
+	size := if x.removed*removedShare >= len(x.control) { len(x.control) } else { 2 * len(x.control) }
+	oldHandles := replace(mut x.handles, make([]u32, size))
+	oldControl := replace(mut x.control, emptyControls(size))
+	x.removed = 0
+
+	for i := 0; i < len(oldControl); i++ {
+		if oldControl[i]&removedControl != 0 {
+			continue // empty, or its key taken out
+		}
+
+		handle := oldHandles[i]
+		hash := maphash.Bytes(x.seed, source.keyOf(handle))
+		place := x.freePlace(hash)
+		x.control[place] = u8(hash >> tagShift)
+		x.handles[place] = handle
+	}
+}
+
+// freePlace returns the first slot free for hash on its probe path,
+// empty or taken out, which there always is below the index's load.
+func (x ref index) freePlace(hash u64) int {
+	groups := len(x.control) / groupSize
+	group := int(hash>>slotShift) & (groups - 1)
+
+	for step := 1; step <= groups; step++ {
+		free := x.group(group) & highBits
+
+		if free != 0 {
+			return group*groupSize + bits.TrailingZeros64(free)/groupSize
+		}
+
+		group = (group + step) & (groups - 1)
+	}
+
+	return 0
+}
+
+// group reads the control bytes of group number g as one word, the
+// first slot's in the low byte.
+func (x ref index) group(g int) u64 {
+	return binary.LittleEndian.Uint64(ref x.control[g*groupSize:]) ?? 0
+}
+
+// emptyControls returns the control bytes of size empty slots.
+func emptyControls(size int) []byte {
+	control := make([]byte, size)
+
+	for i := 0; i < size; i++ {
+		control[i] = emptyControl
+	}
+
+	return control
+}
+
+// matchByte returns a word with the top bit of each byte of word equal
+// to b set, and perhaps of a byte after one, which the caller's own
+// comparison of the control byte rules out.
+func matchByte(word u64, b u8) u64 {
+	x := word ^ (lowBits * u64(b))
+	return (x - lowBits) & ^x & highBits
+}
+
+// matchEmpty returns a word with the top bit of each empty slot's byte
+// set: only an empty slot's control byte has both of its top bits.
+func matchEmpty(word u64) u64 {
+	return word & (word << 1) & highBits
+}
+
+// sameBytes reports whether a and b hold the same bytes.
+func sameBytes(a ref []byte, b ref []byte) bool {
+	return len(a) == len(b) && compareBytes(a, b) == 0
+}

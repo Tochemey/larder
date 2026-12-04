@@ -1,0 +1,103 @@
+// Copyright (c) 2026 Arsene Gandote
+// Use of this source code is governed by the MIT License
+// that can be found in the LICENSE file.
+
+package store
+
+import (
+	"expect"
+	"hash/maphash"
+	"math/rand"
+	"strconv"
+)
+
+// How many changes the model test makes and how many keys it draws
+// from, enough for the table to grow many times and to be rebuilt in
+// place of its taken-out slots; and how often it checks the whole
+// table.
+const tableChanges = 50000
+const tableKeys = 4000
+const tableCheckEvery = 5000
+
+// A table that keys are put in and taken out of at random holds what a
+// map holds: every key found, with its value, and no other.
+func TestTableAgainstModel() {
+	r := rand.New(seedHigh, seedLow)
+	seed := maphash.MakeSeed()
+	t := newTable(seed)
+	model := map[string]string{}
+
+	for change := 1; change <= tableChanges; change++ {
+		key := strconv.Itoa(r.IntN(tableKeys) ?? 0)
+		hash := maphash.Bytes(seed, key.Bytes())
+
+		match t.find(key.Bytes(), hash) {
+			Some(place) => {
+				expect.EqualText(t.value(place).Text(), expect.IsSome(model.Remove(ref key)))
+				t.take(place)
+			},
+			None => {
+				expect.False(model.Contains(ref key))
+				value := "value " + key
+				_ = t.insert(key.Bytes(), hash, value.Bytes(), 0)
+				model.Insert(key, value)
+			},
+		}
+
+		if change%tableCheckEvery == 0 {
+			checkTable(ref t, ref model)
+		}
+	}
+
+	checkTable(ref t, ref model)
+}
+
+// The empty key is a key like another: found once put, and kept when the
+// table grows past it.
+func TestTableEmptyKey() {
+	seed := maphash.MakeSeed()
+	t := newTable(seed)
+	_ = t.insert("".Bytes(), maphash.Bytes(seed, "".Bytes()), "nothing".Bytes(), 0)
+
+	for i := 0; i < tableKeys; i++ {
+		key := strconv.Itoa(i)
+		_ = t.insert(key.Bytes(), maphash.Bytes(seed, key.Bytes()), "v".Bytes(), 0)
+	}
+
+	place := expect.IsSome(t.find("".Bytes(), maphash.Bytes(seed, "".Bytes())))
+	expect.EqualText(t.value(place).Text(), "nothing")
+	expect.Equal(ref t.keys.count, ref tableKeys+1)
+}
+
+// A group's control word matches the tag where it stands and finds the
+// empty slots.
+func TestControlWords() {
+	word := u64(0xFF_FF_FF_80_FF_05_FF_05) // from the low byte: tag 5, empty, tag 5, empty, taken out, empty, empty, empty
+	matched := matchByte(word, 5)
+	expect.True(matched&0x80 != 0)
+	expect.True(matched&0x80_00_00 != 0)
+	expect.True(matchEmpty(word)&0x80_00 != 0)
+	expect.True(matchEmpty(word)&0x80 == 0)
+	expect.True(matchEmpty(word)&0x80_00_00_00_00 == 0)
+}
+
+// checkTable holds the table to the model: its count, every key of the
+// model found with its value, and every full slot a key of the model.
+func checkTable(t ref table, model ref map[string]string) {
+	expect.Equal(ref t.keys.count, ref len(model))
+
+	for key, value := range model {
+		place := expect.IsSome(t.find(key.Bytes(), maphash.Bytes(t.keys.seed, key.Bytes())))
+		expect.EqualText(t.value(place).Text(), value)
+	}
+
+	full := 0
+	for i := 0; i < len(t.keys.control); i++ {
+		if t.keys.control[i]&removedControl == 0 {
+			full++
+			expect.True(model.Contains(t.key(i).Text()))
+		}
+	}
+
+	expect.Equal(ref full, ref t.keys.count)
+}

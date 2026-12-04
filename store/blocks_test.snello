@@ -1,0 +1,159 @@
+// Copyright (c) 2026 Arsene Gandote
+// Use of this source code is governed by the MIT License
+// that can be found in the LICENSE file.
+
+package store
+
+import (
+	"expect"
+	"hash/maphash"
+	"strconv"
+)
+
+// How many keys the compaction tests write, how many of them they keep,
+// one in so many, and how many times the churn test writes one key.
+const storeKeys = 20000
+const keptEvery = 20
+const churnWrites = 50000
+
+// The most chunks one key written again and again may hold: the one
+// being filled, and the one being compacted.
+const churnChunks = 3
+
+// The most room a chunk of one small block takes.
+const oneBlockRoom = 64
+
+// A varint reads back as written, at the lengths where it takes one
+// more byte, and takes the bytes varintSize says.
+func TestVarint() {
+	for _, n := range []int{0, 1, 127, 128, 16383, 16384, 2097151, 2097152} {
+		written := []byte{}
+		appendVarint(mut written, n)
+		read, after := readVarint(ref written, 0)
+
+		expect.Equal(ref read, ref n)
+		expect.Equal(ref after, ref len(written))
+		expect.Equal(ref varintSize(n), ref len(written))
+	}
+}
+
+// A block reads back its flags, key and value, in a chunk and as a
+// large block of its own; a value of its length is written in place;
+// and a large block freed gives its index to the next.
+func TestBlockStoreBlocks() {
+	a := newBlockStore()
+	small := a.allocate(expiringFlag, "key".Bytes(), "value".Bytes())
+	expect.True(small&largeBit == 0)
+	expect.EqualText(a.key(small).Text(), "key")
+	expect.EqualText(a.value(small).Text(), "value")
+	expect.True(a.flags(small) == expiringFlag)
+
+	a.overwrite(small, "VALUE".Bytes())
+	expect.EqualText(a.value(small).Text(), "VALUE")
+	a.setFlags(small, sortedFlag)
+	expect.True(a.flags(small) == sortedFlag)
+
+	big := make([]byte, largeLimit)
+	large := a.allocate(0, "big".Bytes(), ref big)
+	expect.True(large&largeBit != 0)
+	expect.Equal(ref len(a.value(large)), ref largeLimit)
+	expect.EqualText(a.key(large).Text(), "big")
+
+	a.free(large)
+	again := a.allocate(0, "other".Bytes(), ref big)
+	expect.Equal(ref again, ref large)
+}
+
+// The first chunk takes room as its blocks come, twice what it had each
+// time it runs out, and never more than chunkSize: one block takes a few
+// bytes, and many fill chunks of chunkSize, those after the first opened
+// whole.
+func TestChunkGrowth() {
+	a := newBlockStore()
+	_ = a.allocate(0, "key".Bytes(), "value".Bytes())
+	expect.True(cap(a.chunks[0]) <= oneBlockRoom)
+
+	for i := 0; len(a.chunks) < 2; i++ {
+		_ = a.allocate(0, strconv.Itoa(i).Bytes(), "value of the key".Bytes())
+	}
+
+	expect.Equal(ref cap(a.chunks[1]), ref chunkSize)
+
+	for i := 0; i < storeKeys; i++ {
+		_ = a.allocate(0, strconv.Itoa(i).Bytes(), "value of the key".Bytes())
+	}
+
+	for _, chunk := range a.chunks {
+		expect.True(cap(chunk) <= chunkSize)
+	}
+}
+
+// Keys taken out leave their chunks sparse, and the writes after
+// compact them: the chunks a table that kept one key in twenty holds
+// are few, and every key it kept reads back.
+func TestCompaction() {
+	seed := maphash.MakeSeed()
+	t := newTable(seed)
+
+	for i := 0; i < storeKeys; i++ {
+		key := strconv.Itoa(i)
+		_ = t.insert(key.Bytes(), maphash.Bytes(seed, key.Bytes()), "value of the key".Bytes(), 0)
+	}
+
+	grown := liveChunks(ref t.blocks)
+
+	for i := 0; i < storeKeys; i++ {
+		if i%keptEvery != 0 {
+			key := strconv.Itoa(i)
+			t.take(expect.IsSome(t.find(key.Bytes(), maphash.Bytes(seed, key.Bytes()))))
+		}
+	}
+
+	for i := 0; i < storeKeys; i++ { // writes, each a step of compaction
+		if i%keptEvery == 0 {
+			key := strconv.Itoa(i)
+			place := expect.IsSome(t.find(key.Bytes(), maphash.Bytes(seed, key.Bytes())))
+			t.write(place, "VALUE OF THE KEY".Bytes())
+		}
+	}
+
+	t.compactStep()
+	expect.True(liveChunks(ref t.blocks) < grown/4)
+
+	for i := 0; i < storeKeys; i += keptEvery {
+		key := strconv.Itoa(i)
+		place := expect.IsSome(t.find(key.Bytes(), maphash.Bytes(seed, key.Bytes())))
+		expect.EqualText(t.value(place).Text(), "VALUE OF THE KEY")
+	}
+}
+
+// One key written again and again, each value of another length than
+// the one before, so that every write moves it and leaves a dead block,
+// holds no more than a chunk or two, however many times it is written.
+func TestChurn() {
+	seed := maphash.MakeSeed()
+	t := newTable(seed)
+	hash := maphash.Bytes(seed, "key".Bytes())
+	place := t.insert("key".Bytes(), hash, "v".Bytes(), 0)
+
+	for i := 0; i < churnWrites; i++ {
+		value := if i%2 == 0 { "short" } else { "a longer value" }
+		t.write(place, value.Bytes())
+	}
+
+	expect.True(liveChunks(ref t.blocks) <= churnChunks)
+	expect.EqualText(t.value(place).Text(), "a longer value")
+}
+
+// liveChunks counts the chunks a block store holds memory for.
+func liveChunks(a ref blockStore) int {
+	count := 0
+
+	for _, chunk := range a.chunks {
+		if cap(chunk) > 0 {
+			count++
+		}
+	}
+
+	return count
+}

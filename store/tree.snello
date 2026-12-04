@@ -4,44 +4,12 @@
 
 package store
 
-import "iter"
-
 // The tree's minimum degree: a node other than the root holds from
 // minDegree-1 to maxItems items, and an inner node one child more than
-// items. Thirty-one items of a score and a member's slice fill a few
+// items. Thirty-one items of a score and a member's id fill a few
 // cache lines, and keep a set of a million members four levels deep.
 const minDegree = 16
 const maxItems = 2*minDegree - 1
-
-// A RangeIter walks a sorted set's members in order from a rank, lending
-// each with its score.
-struct RangeIter impl iter.Iterator<(ref []byte, f64)> {
-	tree   ref tree
-	frames []frame
-	left   int
-}
-
-// Len returns how many members the walk has left to lend.
-func (it ref RangeIter) Len() int {
-	return it.left
-}
-
-// Next returns the next member and its score, or None past the last.
-func (it mut RangeIter) Next() (ref []byte, f64)? {
-	if it.left <= 0 {
-		return None
-	}
-
-	it.left--
-	last := it.frames[len(it.frames)-1]
-	found := ref it.tree.nodes[last.node].items[last.index]
-
-	if it.left > 0 {
-		it.tree.advance(mut it.frames)
-	}
-
-	return Some((ref found.member, found.score))
-}
 
 // A tree is a B-tree of a sorted set's items, ordered by score and then
 // by member, in which each node counts the items under it, so that an
@@ -65,9 +33,12 @@ func (t ref tree) len() int {
 	return t.nodes[t.root].size
 }
 
-// insert adds an item the tree does not hold. A full node is split on
-// the way down, so the leaf it ends at always has room.
-func (t mut tree) insert(score f64, member []byte) {
+// insert adds the member of id, whose score is score and whose bytes are
+// in members, which the tree does not hold. A full node is split on the
+// way down, so the leaf it ends at always has room.
+func (t mut tree) insert(score f64, id u32, members ref memberData) {
+	member := members.keyOf(id)
+
 	if len(t.nodes[t.root].items) == maxItems {
 		old := t.root
 		t.root = t.allocate(node{items: []item{}, children: []int{old}, size: t.nodes[old].size})
@@ -78,17 +49,17 @@ func (t mut tree) insert(score f64, member []byte) {
 
 	for {
 		t.nodes[at].size++
-		i, _ := t.nodes[at].position(score, ref member)
+		i, _ := t.nodes[at].position(score, member, members)
 
 		if t.nodes[at].isLeaf() {
-			t.nodes[at].items.Insert(i, item{score: score, member: member})
+			t.nodes[at].items.Insert(i, item{score: score, member: id})
 			return
 		}
 
 		if len(t.nodes[t.nodes[at].children[i]].items) == maxItems {
 			t.splitChild(at, i)
 
-			if t.nodes[at].items[i].before(score, ref member) {
+			if t.nodes[at].items[i].before(score, member, members) {
 				i++
 			}
 		}
@@ -101,14 +72,15 @@ func (t mut tree) insert(score f64, member []byte) {
 // the walk enters is given an item more than the least, from a sibling
 // or by merging with one, so that the item comes out of a leaf with no
 // walk back up. An item found in an inner node is swapped for the one
-// next to it in a leaf, which is then the one taken out.
-func (t mut tree) remove(score f64, member ref []byte) {
-	target := item{score: score, member: member.Clone()}
+// next to it in a leaf, which is then the one taken out. The member of
+// id, whose bytes are in members, is the one taken out.
+func (t mut tree) remove(score f64, id u32, members ref memberData) {
+	target := item{score: score, member: id}
 	at := t.root
 
 	for {
 		t.nodes[at].size--
-		i, found := t.nodes[at].position(target.score, ref target.member)
+		i, found := t.nodes[at].position(target.score, members.keyOf(target.member), members)
 
 		if t.nodes[at].isLeaf() {
 			if found {
@@ -129,12 +101,12 @@ func (t mut tree) remove(score f64, member ref []byte) {
 		match {
 			len(t.nodes[left].items) >= minDegree => {
 				target = t.lastOf(left)
-				t.nodes[at].items[i] = target.clone()
+				t.nodes[at].items[i] = target
 				at = left
 			},
 			len(t.nodes[right].items) >= minDegree => {
 				target = t.firstOf(right)
-				t.nodes[at].items[i] = target.clone()
+				t.nodes[at].items[i] = target
 				at = right
 			},
 			_ => at = t.merge(at, i),
@@ -142,14 +114,15 @@ func (t mut tree) remove(score f64, member ref []byte) {
 	}
 }
 
-// rank returns the number of items before an item the tree holds.
-func (t ref tree) rank(score f64, member ref []byte) int {
+// rank returns the number of items before an item the tree holds, of
+// score and member, the members' bytes in members.
+func (t ref tree) rank(score f64, member ref []byte, members ref memberData) int {
 	rank := 0
 	at := t.root
 
 	for {
 		n := ref t.nodes[at]
-		i, found := n.position(score, member)
+		i, found := n.position(score, member, members)
 		rank += i
 
 		if n.isLeaf() {
@@ -168,17 +141,16 @@ func (t ref tree) rank(score f64, member ref []byte) int {
 	}
 }
 
-// walk returns a RangeIter over count items from the one at rank start,
-// fewer when the tree ends first.
-func (t ref tree) walk(start int, count int) RangeIter {
-	frames := []frame{}
-	left := if start < 0 || start >= t.len() { 0 } else { min(count, t.len()-start) }
-
-	if left > 0 {
-		t.seek(start, mut frames)
+// start writes into frames the walk to the item at rank start, and
+// returns how many of count items the tree holds from it on: none when
+// start is outside the tree.
+func (t ref tree) start(start int, count int, frames mut []frame) int {
+	if start < 0 || start >= t.len() || count <= 0 {
+		return 0
 	}
 
-	return RangeIter{tree: t, frames: frames, left: left}
+	t.seek(start, frames)
+	return min(count, t.len()-start)
 }
 
 // seek writes into frames the walk from the root to the item at rank,
@@ -409,7 +381,7 @@ func (t ref tree) lastOf(at int) item {
 	}
 
 	items := ref t.nodes[at].items
-	return items[len(items)-1].clone()
+	return items[len(items)-1]
 }
 
 // firstOf returns a copy of the first item under at.
@@ -418,7 +390,7 @@ func (t ref tree) firstOf(at int) item {
 		at = t.nodes[at].children[0]
 	}
 
-	return t.nodes[at].items[0].clone()
+	return t.nodes[at].items[0]
 }
 
 // sizeOf counts the items under n, its own among them.
@@ -475,45 +447,41 @@ func (n ref node) isLeaf() bool {
 }
 
 // position returns the place of the first of n's items not before the
-// item of score and member, and whether it is that item.
-func (n ref node) position(score f64, member ref []byte) (int, bool) {
+// item of score and member, the members' bytes in members, and whether
+// it is that item.
+func (n ref node) position(score f64, member ref []byte, members ref memberData) (int, bool) {
 	low := 0
 	high := len(n.items)
 
 	for low < high {
 		middle := (low + high) / 2
 
-		if n.items[middle].before(score, member) {
+		if n.items[middle].before(score, member, members) {
 			low = middle + 1
 		} else {
 			high = middle
 		}
 	}
 
-	found := low < len(n.items) && n.items[low].score == score && compareBytes(ref n.items[low].member, member) == 0
+	found := low < len(n.items) && n.items[low].score == score && compareBytes(members.keyOf(n.items[low].member), member) == 0
 	return (low, found)
 }
 
-// An item is a member with its score.
-struct item {
+// An item is a member, by its id, with its score.
+struct item impl Copy {
 	score  f64
-	member []byte
+	member u32
 }
 
 // before reports whether the item comes before the item of score and
 // member: a lower score first, and for equal scores the member whose
-// bytes come first.
-func (i ref item) before(score f64, member ref []byte) bool {
+// bytes come first, the members' bytes in members.
+func (i ref item) before(score f64, member ref []byte, members ref memberData) bool {
 	if i.score != score {
 		return i.score < score
 	}
 
-	return compareBytes(ref i.member, member) < 0
-}
-
-// clone returns a copy of the item.
-func (i ref item) clone() item {
-	return item{score: i.score, member: i.member.Clone()}
+	return compareBytes(members.keyOf(i.member), member) < 0
 }
 
 // A frame is a step of a walk: in each frame but the last, the child of

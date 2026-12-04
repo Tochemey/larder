@@ -1,0 +1,150 @@
+// Copyright (c) 2026 Arsene Gandote
+// Use of this source code is governed by the MIT License
+// that can be found in the LICENSE file.
+
+package main
+
+import "larder"
+
+// The most arguments PUBSUB CHANNELS and SHARDCHANNELS take, their
+// command's name and their own among them, and a pattern at most.
+const channelsMostArguments = 3
+
+// What RESET answers.
+const resetText = "RESET"
+
+// What PUBSUB answers a subcommand given arguments it does not take, as
+// Redis answers it around the subcommand's name.
+const subcommandSyntaxStart = "ERR unknown subcommand or wrong number of arguments for '"
+const subcommandSyntaxEnd = "'. Try PUBSUB HELP."
+
+// PUBSUB HELP's lines, as Redis writes them.
+const helpHeader = "PUBSUB <subcommand> [<arg> [value] [opt] ...]. Subcommands are:"
+const helpFooter = "HELP"
+const helpFooterText = "    Print this help."
+
+// subscribe serves SUBSCRIBE.
+func subscribe(s ref server, conn mut larder.Conn<client>, cmd ref larder.Command) {
+	s.pubsub.Subscribe(conn, cmd)
+}
+
+// psubscribe serves PSUBSCRIBE.
+func psubscribe(s ref server, conn mut larder.Conn<client>, cmd ref larder.Command) {
+	s.pubsub.Psubscribe(conn, cmd)
+}
+
+// ssubscribe serves SSUBSCRIBE.
+func ssubscribe(s ref server, conn mut larder.Conn<client>, cmd ref larder.Command) {
+	s.pubsub.Ssubscribe(conn, cmd)
+}
+
+// unsubscribe serves UNSUBSCRIBE.
+func unsubscribe(s ref server, conn mut larder.Conn<client>, cmd ref larder.Command) {
+	s.pubsub.Unsubscribe(conn, cmd)
+}
+
+// punsubscribe serves PUNSUBSCRIBE.
+func punsubscribe(s ref server, conn mut larder.Conn<client>, cmd ref larder.Command) {
+	s.pubsub.Punsubscribe(conn, cmd)
+}
+
+// sunsubscribe serves SUNSUBSCRIBE.
+func sunsubscribe(s ref server, conn mut larder.Conn<client>, cmd ref larder.Command) {
+	s.pubsub.Sunsubscribe(conn, cmd)
+}
+
+// publish serves PUBLISH: the message sent, and the number of
+// subscribers it was sent to answered.
+func publish(s ref server, conn mut larder.Conn<client>, cmd ref larder.Command) {
+	conn.WriteInt(s.pubsub.Publish(conn, argument(cmd, 1), argument(cmd, 2)))
+}
+
+// spublish serves SPUBLISH, to a shard channel.
+func spublish(s ref server, conn mut larder.Conn<client>, cmd ref larder.Command) {
+	conn.WriteInt(s.pubsub.Spublish(conn, argument(cmd, 1), argument(cmd, 2)))
+}
+
+// reset serves RESET: every subscription of the connection and its name
+// taken away, with no answer but RESET.
+func reset(s ref server, conn mut larder.Conn<client>, cmd ref larder.Command) {
+	s.pubsub.Reset(conn)
+	conn.SetContext(client{name: ""})
+	conn.WriteString(resetText)
+}
+
+// pubsubCommand serves PUBSUB's subcommands, which the server has
+// checked: CHANNELS and SHARDCHANNELS with a pattern or none, NUMSUB and
+// SHARDNUMSUB of the channels given, NUMPAT, and HELP.
+func pubsubCommand(s ref server, conn mut larder.Conn<client>, cmd ref larder.Command) {
+	match {
+		cmd.Len() > channelsMostArguments && (cmd.ArgIs(1, "channels") || cmd.ArgIs(1, "shardchannels")) => writeSubcommandSyntax(mut conn, cmd),
+		cmd.ArgIs(1, "channels") => writeChannels(mut conn, s.pubsub.Channels(cmd.Arg(2))),
+		cmd.ArgIs(1, "shardchannels") => writeChannels(mut conn, s.pubsub.ShardChannels(cmd.Arg(2))),
+		cmd.ArgIs(1, "numsub") => {
+			conn.WriteArray(2 * (cmd.Len() - 2))
+
+			for i := 2; i < cmd.Len(); i++ {
+				conn.WriteBulk(argument(cmd, i))
+				conn.WriteInt(s.pubsub.NumSub(argument(cmd, i)))
+			}
+		},
+		cmd.ArgIs(1, "shardnumsub") => {
+			conn.WriteArray(2 * (cmd.Len() - 2))
+
+			for i := 2; i < cmd.Len(); i++ {
+				conn.WriteBulk(argument(cmd, i))
+				conn.WriteInt(s.pubsub.ShardNumSub(argument(cmd, i)))
+			}
+		},
+		cmd.ArgIs(1, "numpat") => conn.WriteInt(s.pubsub.NumPat()),
+		_ => writePubsubHelp(mut conn),
+	}
+}
+
+// writeChannels answers the channels CHANNELS or SHARDCHANNELS found.
+func writeChannels(conn mut larder.Conn<client>, channels [][]byte) {
+	conn.WriteArray(len(channels))
+
+	for _, channel := range channels {
+		conn.WriteBulk(ref channel)
+	}
+}
+
+// writeSubcommandSyntax answers a PUBSUB subcommand given arguments it
+// does not take, as Redis answers it, the subcommand as it was sent, cut
+// at maxEchoed bytes.
+func writeSubcommandSyntax(conn mut larder.Conn<client>, cmd ref larder.Command) {
+	sub := argument(cmd, 1)
+	message := []byte{}
+	message.Extend(subcommandSyntaxStart.Bytes())
+	message.Extend(sub[0:min(len(sub), maxEchoed)])
+	message.Extend(subcommandSyntaxEnd.Bytes())
+	conn.WriteError(message.Text())
+}
+
+// writePubsubHelp answers PUBSUB HELP, Redis's lines.
+func writePubsubHelp(conn mut larder.Conn<client>) {
+	lines := []string{
+		"CHANNELS [<pattern>]",
+		"    Return the currently active channels matching a <pattern> (default: '*').",
+		"NUMPAT",
+		"    Return number of subscriptions to patterns.",
+		"NUMSUB [<channel> ...]",
+		"    Return the number of subscribers for the specified channels, excluding",
+		"    pattern subscriptions(default: no channels).",
+		"SHARDCHANNELS [<pattern>]",
+		"    Return the currently active shard level channels matching a <pattern> (default: '*').",
+		"SHARDNUMSUB [<shardchannel> ...]",
+		"    Return the number of subscribers for the specified shard level channel(s)",
+	}
+
+	conn.WriteArray(len(lines) + 3)
+	conn.WriteString(helpHeader)
+
+	for _, line := range lines {
+		conn.WriteString(ref line)
+	}
+
+	conn.WriteString(helpFooter)
+	conn.WriteString(helpFooterText)
+}

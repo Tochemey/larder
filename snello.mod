@@ -2,4 +2,4 @@
 // protocol, one package at the module's root, imported as larder.
 module larder
 
-snello 0.1.0-beta.1
+snello 0.1.0-beta.3

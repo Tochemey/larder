@@ -1,0 +1,90 @@
+// Copyright (c) 2026 Arsene Gandote
+// Use of this source code is governed by the MIT License
+// that can be found in the LICENSE file.
+
+package main
+
+import (
+	"expect"
+	"net"
+	"strconv"
+	"sync"
+	"time"
+
+	"larder"
+)
+
+// The host the test's server listens on, a port the system picks, and
+// how long the test counts.
+const testAddress = "127.0.0.1:0"
+const testHost = "127.0.0.1"
+const countTime = 200 * time.Millisecond
+
+// How many messages the test publishes.
+const published = 10
+
+// A relay is the test's server: SUBSCRIBE and PUBLISH through a PubSub.
+struct relay impl larder.Handler<()> {
+	pubsub larder.PubSub
+}
+
+func (r ref relay) ServeRESP(conn mut larder.Conn<()>, cmd ref larder.Command) {
+	match {
+		cmd.Is("subscribe") => r.pubsub.Subscribe(conn, cmd),
+		cmd.Is("ping") => conn.WriteString("PONG"),
+		_ => conn.WriteError("ERR unknown"),
+	}
+}
+
+// A connection subscribes to its own channel with --each, and to the
+// shared one without.
+func TestChannelOf() {
+	shared := Options{Host: "h".Clone(), Port: 1, Connections: 2, Each: false, Channel: "news".Clone(), Message: "hello".Clone(), Seconds: 0, Subscribe: true}
+	each := Options{Host: "h".Clone(), Port: 1, Connections: 2, Each: true, Channel: "news".Clone(), Message: "hello".Clone(), Seconds: 0, Subscribe: true}
+
+	expect.EqualText(ref channelOf(ref shared, 7), "news")
+	expect.EqualText(ref channelOf(ref each, 7), "channel:7")
+}
+
+// The sizes the client counts by are those of the frames a server sends.
+func TestFrameSizes() {
+	expect.EqualText(subscribeCommand("news").Text(), "*2\r\n$9\r\nSUBSCRIBE\r\n$4\r\nnews\r\n")
+	expect.Equal(ref confirmationSize("news"), ref len("*3\r\n$9\r\nsubscribe\r\n$4\r\nnews\r\n:1\r\n"))
+	expect.Equal(ref messageSize("news", "hello"), ref len("*3\r\n$7\r\nmessage\r\n$4\r\nnews\r\n$5\r\nhello\r\n"))
+}
+
+// A subscribed connection counts every byte of what it is sent until
+// its deadline.
+func TestSubscribeAndCount() {
+	pubsub := larder.NewPubSub()
+	server := larder.NewServer<relay, ()>(testAddress, relay{pubsub: pubsub.Clone()})
+	spawn serve(server.Clone())
+
+	for server.Addr().IsNone() {
+		time.Sleep(time.Millisecond)
+	}
+
+	addr := expect.IsSome(server.Addr())
+	_, port := expect.IsOk(net.SplitHostPort(ref addr))
+	options := Options{Host: testHost.Clone(), Port: expect.IsOk(strconv.Atoi(port)), Connections: 1, Each: false, Channel: "news".Clone(), Message: "hello".Clone(), Seconds: 0, Subscribe: true}
+	conn := expect.IsOk(subscribed(ref options, "news"))
+
+	for i := 0; i < published; i++ {
+		expect.Equal(ref pubsub.PublishNow("news".Bytes(), "hello".Bytes()), ref 1)
+	}
+
+	received := sync.NewArc(sync.NewCounter(0))
+	done := sync.NewWaitGroup()
+	_ = done.Add(1)
+	spawn count(conn, time.Now().Add(countTime), received.Clone(), done.Clone())
+	done.Wait()
+
+	expect.Equal(ref received.Get().Load(), ref (published * messageSize("news", "hello")))
+	_ = expect.IsOk(pinged(ref options))
+	_ = expect.IsOk(server.Close())
+}
+
+// serve serves the test's server until it is closed.
+func serve(server larder.Server<relay, ()>) {
+	_ = server.ListenAndServe()
+}

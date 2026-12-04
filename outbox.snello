@@ -1,0 +1,258 @@
+// Copyright (c) 2026 Arsene Gandote
+// Use of this source code is governed by the MIT License
+// that can be found in the LICENSE file.
+
+package larder
+
+import (
+	"io"
+	"net"
+	"sync"
+	"time"
+)
+
+// The most an outbox holds unwritten of what is published to it, the
+// hard limit Redis gives a pub/sub client's output: a subscriber whose
+// outbox reaches it is dropped.
+const outboxHardLimit = 32 * 1024 * 1024
+
+// How long a write to a subscriber's socket may take before the
+// subscriber is dropped, unless its PubSub is given another time.
+const stalledWrite = 10 * time.Second
+
+// How many bytes an outbox takes before another push is to flush it:
+// the push that starts what it holds flushes it, and so does each push
+// that takes it past this many more, so that a subscriber whose first
+// flusher waits on another socket is written by the next.
+const flushEvery = 64 * 1024
+
+// What a write to a dropped outbox's connection says.
+const outboxDroppedText = "the connection's output was dropped"
+
+// What a push into an outbox did.
+enum pushed impl Copy, Eq {
+	// Pending: the frame waits behind others, which a task that pushed
+	// before writes.
+	Pending
+	// PendingToFlush: the task that pushed the frame is to flush the
+	// outbox.
+	PendingToFlush
+	// Dropped: the frame took the outbox to its limit, which dropped
+	// it; the task that pushed it is to flush the outbox, which ends
+	// the connection's sending.
+	Dropped
+	// Refused: the outbox is dropped or ended, and took nothing.
+	Refused
+}
+
+// An outbox is the sending side of a connection whose socket a
+// subscription split, under two locks. The queue's holds the bytes
+// pushed and not yet written, and is held only to put bytes in or take
+// them out, so a push never waits on a socket. The socket's holds the
+// write half, and is held for the length of a write by the task that
+// flushes: whoever sends to the connection, a publisher or the
+// connection itself, pushes and then flushes in its own task, so a
+// reply and a message never cross. A task takes the socket's lock
+// before the queue's, never the other way.
+struct outbox {
+	queue  sync.Mutex<outboxQueue>
+	socket sync.Mutex<outboxSocket>
+}
+
+// push puts a copy of a published frame after what the outbox holds,
+// and says whether the task that pushed it is to flush the outbox. An
+// outbox the frame takes to the hard limit is dropped.
+func (o ref outbox) push(frame ref []byte) pushed {
+	guard := o.queue.Lock()
+	return guard.Get().add(frame, true)
+}
+
+// pushOwn puts a copy of the connection's own replies after what the
+// outbox holds, which the limit of what is published does not count.
+func (o ref outbox) pushOwn(frame ref []byte) pushed {
+	guard := o.queue.Lock()
+	return guard.Get().add(frame, false)
+}
+
+// flush writes what the outbox holds to the socket, and ends the
+// sending of one that was dropped.
+func (o ref outbox) flush() {
+	guard := o.socket.Lock()
+	socket := guard.Get()
+	_ = socket.writePending(ref o.queue, time.Now().Add(socket.wait))
+}
+
+// send writes what the outbox holds and then the replies out holds, in
+// the time of one write, and leaves out empty; a dropped outbox takes
+// nothing and fails.
+func (o ref outbox) send(out mut []byte) Result<(), io.Error> {
+	guard := o.socket.Lock()
+	socket := guard.Get()
+	until := time.Now().Add(socket.wait)
+	result := socket.writePending(ref o.queue, until)
+
+	if result.IsOk() {
+		result = socket.writeBy(out, until, ref o.queue)
+	}
+
+	emptyBuffer(out)
+	return result
+}
+
+// open reports whether the outbox takes frames: its connection has not
+// ended and was not dropped.
+func (o ref outbox) open() bool {
+	guard := o.queue.Lock()
+	return guard.Get().open
+}
+
+// finish ends the outbox as its connection ends: what it holds is
+// written first when send is true, and let go otherwise, and the
+// connection's sending is ended.
+func (o ref outbox) finish(send bool) {
+	guard := o.socket.Lock()
+	socket := guard.Get()
+
+	if send {
+		_ = socket.writePending(ref o.queue, time.Now().Add(socket.wait))
+	}
+
+	closeQueue(ref o.queue)
+	socket.end()
+}
+
+// What an outbox's queue lock guards: the bytes pushed and not yet
+// written, and whether the outbox still takes frames.
+struct outboxQueue {
+	pending []byte
+	open    bool
+}
+
+// add puts a copy of frame after what is pending, and says what the
+// push did; limited, it closes a queue the frame takes to the hard
+// limit.
+func (q mut outboxQueue) add(frame ref []byte, limited bool) pushed {
+	if !q.open {
+		return Refused
+	}
+
+	before := len(q.pending)
+	q.pending.Extend(frame)
+	after := len(q.pending)
+
+	if limited && after >= outboxHardLimit {
+		q.close()
+		return Dropped
+	}
+
+	if before == 0 || before/flushEvery != after/flushEvery {
+		return PendingToFlush
+	}
+
+	return Pending
+}
+
+// close makes the queue take nothing more and lets what it holds go.
+func (q mut outboxQueue) close() {
+	q.open = false
+	q.pending = []byte{}
+}
+
+// What an outbox's socket lock guards: the write half, an emptied
+// buffer to give the queue for the one a write takes, how long a write
+// may take, and whether the connection's sending was ended.
+struct outboxSocket {
+	writer net.ConnWriter
+	spare  []byte
+	wait   time.Duration
+	ended  bool
+}
+
+// writePending takes what the queue holds and writes it by until. A
+// queue that was closed ends the sending and fails.
+func (s mut outboxSocket) writePending(queue ref sync.Mutex<outboxQueue>, until time.Time) Result<(), io.Error> {
+	taken := takePending(queue, replace(mut s.spare, []byte{})) ?? {
+		s.end()
+		return Err(droppedError())
+	}
+
+	result := s.writeBy(ref taken, until, queue)
+	s.spare = taken
+	emptyBuffer(mut s.spare)
+
+	return result
+}
+
+// writeBy writes bytes whole to the socket by until: a write that
+// fails, or is not done by then, drops the outbox.
+func (s mut outboxSocket) writeBy(bytes ref []byte, until time.Time, queue ref sync.Mutex<outboxQueue>) Result<(), io.Error> {
+	if s.ended {
+		return Err(droppedError())
+	}
+
+	if len(bytes) == 0 {
+		return Ok(())
+	}
+
+	if failure := s.deadlined(bytes, until).Err() {
+		closeQueue(queue)
+		s.end()
+
+		return Err(failure)
+	}
+
+	return Ok(())
+}
+
+// deadlined sets the write's deadline and writes bytes.
+func (s mut outboxSocket) deadlined(bytes ref []byte, until time.Time) Result<(), io.Error> {
+	s.writer.SetWriteDeadline(until)?
+	_ = s.writer.Write(bytes)?
+
+	return Ok(())
+}
+
+// end ends the connection's sending, once, so that the client reads an
+// end.
+func (s mut outboxSocket) end() {
+	if s.ended {
+		return
+	}
+
+	s.ended = true
+	_ = s.writer.CloseWrite()
+}
+
+// newOutbox returns an open outbox holding nothing, which writes
+// through writer and gives each write wait.
+func newOutbox(writer net.ConnWriter, wait time.Duration) sync.Arc<outbox> {
+	queue := outboxQueue{pending: []byte{}, open: true}
+	socket := outboxSocket{writer: writer, spare: []byte{}, wait: wait, ended: false}
+
+	return sync.NewArc(outbox{queue: sync.NewMutex(queue), socket: sync.NewMutex(socket)})
+}
+
+// takePending takes what the queue holds, leaving spare, an empty
+// buffer, in its place; None when the queue was closed.
+func takePending(queue ref sync.Mutex<outboxQueue>, spare []byte) ([]byte)? {
+	guard := queue.Lock()
+	held := guard.Get()
+
+	if !held.open {
+		return None
+	}
+
+	return Some(replace(mut held.pending, spare))
+}
+
+// closeQueue closes the queue of an outbox that is dropped or ended.
+func closeQueue(queue ref sync.Mutex<outboxQueue>) {
+	guard := queue.Lock()
+	guard.Get().close()
+}
+
+// droppedError is what a write to a dropped outbox's connection fails
+// with.
+func droppedError() io.Error {
+	return io.NewError("write", "", outboxDroppedText, io.Other)
+}

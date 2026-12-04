@@ -7,37 +7,85 @@ package larder
 import (
 	"io"
 	"net"
+	"sync"
+	"task"
+	"time"
 )
+
+// What a connection's address is while its socket is being split,
+// which no caller sees.
+const noAddress = ""
+
+// How long a subscriber's read waits before it looks whether its
+// outbox was dropped, ending the connection if so and reading on
+// otherwise: a subscriber has no idle time, and a dropped one whose
+// client neither sends nor closes is let go within this time.
+const stalledRead = 60 * time.Second
 
 // A Conn is a client's connection as its handler sees it: the replies
 // written to it, which the server flushes once the batch of commands
 // they answer is run, and the context the handler keeps for it, a C of
-// the handler's choosing.
+// the handler's choosing. Once it subscribes through a PubSub its
+// socket is split, and its replies go through its outbox, at the end
+// of each batch and before each subscription's answer.
 //
 //	conn.WriteString("PONG")
 //	conn.SetContext(session{name: "ana"})
 struct Conn<C> impl ReplyWriter {
-	socket     net.Conn
+	stream     connStream
+	pubsub     subscriptions?
+	owed       []sync.Arc<outbox> // the subscribers' outboxes its PUBLISHes were first to fill, flushed at the end of the batch
 	context    C?
 	closing    bool
 	detaching  bool
 	skipping   bool
 	readBuffer int
+	deadlined  bool               // whether the last read set a deadline, which the next read that sets none clears
 }
 
 // A DetachedConn is a connection its handler took over with Detach: it
-// owns the socket, what was read and not yet run, and the context, and
-// reads and answers commands as its handler chooses, flushing when it
-// chooses.
+// owns the socket, or its read half and its outbox when it subscribed,
+// what was read and not yet run, and the context, and reads and answers
+// commands as its handler chooses, flushing when it chooses.
 struct DetachedConn<C> impl ReplyWriter {
-	socket  net.Conn
-	input   commandBuffer
-	context C?
+	stream    connStream
+	pubsub    subscriptions?
+	input     commandBuffer
+	context   C?
+	deadlined bool           // whether the connection's last read set a deadline, which its first read clears
+}
+
+// A connection's socket: whole, or its read half once a subscription
+// split it, the write half its outbox's; Taken only while it is split.
+enum connStream {
+	Whole(net.Conn)
+	Split(net.ConnReader)
+	Taken
+}
+
+// A streamReader reads a connection's stream, its read deadline set to
+// idle from each read when idle is set, so that a client that sends
+// nothing for that long ends its connection. armed says whether the
+// socket has a deadline an earlier read set, which a read that sets
+// none clears, and says so again once the reader is done. A
+// subscriber's has no idle time and watches its outbox: its read waits
+// stalledRead at a time, and goes on waiting while the outbox is not
+// dropped.
+struct streamReader impl io.Reader {
+	stream mut connStream
+	idle   time.Duration
+	armed  bool
+	watch  ref sync.Arc<outbox>?
+}
+
+// A bufferWriter writes into a buffer of replies.
+struct bufferWriter impl io.Writer {
+	out mut []byte
 }
 
 // RemoteAddr returns the client's address, "127.0.0.1:50338".
 func (c ref Conn<C>) RemoteAddr() ref string {
-	return c.socket.RemoteAddr()
+	return c.stream.remoteAddr()
 }
 
 // Close ends the connection once the handler returns: the replies
@@ -82,21 +130,74 @@ func (c mut Conn<C>) SkipPipeline() {
 }
 
 // NetConn lends the connection's socket, for an option the server does
-// not set.
-func (c mut Conn<C>) NetConn() mut net.Conn {
-	return mut c.socket
+// not set, or None once a subscription split it, when no one value is
+// its socket.
+func (c mut Conn<C>) NetConn() mut net.Conn? {
+	return c.stream.socket()
+}
+
+// Subscribed reports whether the connection is in Redis's subscribed
+// context: it has a channel, a pattern or a shard channel, so that a
+// command AllowedSubscribed does not allow is refused, with
+// WriteSubscribedOnly, and PING answers an array.
+func (c ref Conn<C>) Subscribed() bool {
+	return subscribedOf(ref c.pubsub)
+}
+
+// WriteSubscribedOnly writes what Redis answers a command a connection
+// in the subscribed context may not run, name the command's name as
+// Redis writes it, in lower case: "ERR Can't execute 'get': only
+// (P|S)SUBSCRIBE / (P|S)UNSUBSCRIBE / PING / QUIT / RESET are allowed in
+// this context".
+func (c mut Conn<C>) WriteSubscribedOnly(name ref string) {
+	message := []byte{}
+	message.Extend(subscribedOnlyStart.Bytes())
+	message.Extend(name.Bytes())
+	message.Extend(subscribedOnlyEnd.Bytes())
+	AppendError(mut c.out, message.Text())
 }
 
 // WriteBulkFrom writes a bulk string of n bytes read from r, flushing
 // the replies before it and copying the bytes to the client as they are
-// read, as Writer's WriteBulkFrom does.
+// read, as Writer's WriteBulkFrom does; once a subscription split the
+// socket, the bytes go into the outbox with the replies.
 func (c mut Conn<C>) WriteBulkFrom<R: io.Reader>(n i64, r mut R) Result<(), io.Error> {
-	return writeBulkFrom(mut c.socket, mut c.out, n, mut r)
+	c.flushSubscribers() // before a write that may wait on this client
+	return bulkFrom(mut c.stream, mut c.out, n, mut r)
+}
+
+// endSubscriptions takes a connection whose socket a subscription
+// split out of every name it has, then ends its outbox, writing what it
+// holds when send is true and letting it go otherwise; a connection
+// whose socket is whole has none.
+func (c mut Conn<C>) endSubscriptions(send bool) {
+	match c.pubsub {
+		Some(active) => active.end(send),
+		None => {},
+	}
+}
+
+// flushOwn writes the outbox of a subscriber's connection for what its
+// own pushes put in it, as the end of a batch does.
+func (c mut Conn<C>) flushOwn() {
+	match c.pubsub {
+		Some(active) => active.flush(),
+		None => {},
+	}
+}
+
+// flushSubscribers writes the outboxes the connection's PUBLISHes were
+// first to fill: at the end of its batch, before anything that may wait
+// on its own client, and after each call of its handler outside a
+// batch. A subscriber that has not taken the write within its PubSub's
+// wait is dropped, so the connection waits that long at most on each.
+func (c mut Conn<C>) flushSubscribers() {
+	flushAll(mut c.owed)
 }
 
 // RemoteAddr returns the client's address.
 func (d ref DetachedConn<C>) RemoteAddr() ref string {
-	return d.socket.RemoteAddr()
+	return d.stream.remoteAddr()
 }
 
 // Context returns the context the handler set, or None.
@@ -113,9 +214,10 @@ func (d mut DetachedConn<C>) SetContext(v C) {
 	d.context = Some(v)
 }
 
-// NetConn lends the connection's socket.
-func (d mut DetachedConn<C>) NetConn() mut net.Conn {
-	return mut d.socket
+// NetConn lends the connection's socket, or None once a subscription
+// split it.
+func (d mut DetachedConn<C>) NetConn() mut net.Conn? {
+	return d.stream.socket()
 }
 
 // ReadCommand returns the next command: those of the batch the server
@@ -124,21 +226,184 @@ func (d mut DetachedConn<C>) NetConn() mut net.Conn {
 // written to the client. The command is lent from the connection, so
 // what a reply needs of it is copied before the reply is written.
 func (d mut DetachedConn<C>) ReadCommand() Result<Command, Failure> {
-	return d.input.readCommand(mut d.socket)
+	reader := streamReader{stream: mut d.stream, idle: 0, armed: d.deadlined, watch: watchOf(ref d.pubsub, subscribedOf(ref d.pubsub))}
+	result := d.input.readCommand(mut reader)
+	d.deadlined = reader.armed // unchanged when the command was one already read
+
+	return result
 }
 
-// Flush writes the replies written since the last flush.
+// Flush writes the replies written since the last flush, through the
+// outbox once a subscription split the socket.
 func (d mut DetachedConn<C>) Flush() Result<(), io.Error> {
-	return flushReplies(mut d.socket, mut d.out)
+	return sendReplies(mut d.stream, mut d.pubsub, mut d.out)
 }
 
 // WriteBulkFrom writes a bulk string of n bytes read from r, as Writer's
 // WriteBulkFrom does.
 func (d mut DetachedConn<C>) WriteBulkFrom<R: io.Reader>(n i64, r mut R) Result<(), io.Error> {
-	return writeBulkFrom(mut d.socket, mut d.out, n, mut r)
+	return bulkFrom(mut d.stream, mut d.out, n, mut r)
 }
 
 // Close flushes the replies written and closes the connection.
 func (d DetachedConn<C>) Close() Result<(), io.Error> {
-	return flushReplies(mut d.socket, mut d.out)
+	return sendReplies(mut d.stream, mut d.pubsub, mut d.out)
+}
+
+// remoteAddr returns the client's address.
+func (s ref connStream) remoteAddr() ref string {
+	return match s {
+		Whole(socket) => socket.RemoteAddr(),
+		Split(reader) => reader.RemoteAddr(),
+		Taken => ref noAddress,
+	}
+}
+
+// socket lends the whole socket, or None once it is split.
+func (s mut connStream) socket() mut net.Conn? {
+	return match s {
+		Whole(socket) => Some(socket),
+		_ => None,
+	}
+}
+
+// Read reads the stream, its deadline set first when idle is set; a
+// stream being split reads as ended, which no caller sees.
+func (r mut streamReader) Read(buffer mut []byte) Result<int, io.Error> {
+	for {
+		match r.readOnce(buffer) {
+			Ok(n) => return Ok(n),
+			Err(failure) => {
+				if failure.Kind() == io.TimedOut && !task.Cancelled() && r.watched() {
+					continue // a subscriber whose outbox is not dropped, in a scope not cancelled: it waits on
+				}
+
+				return Err(failure)
+			},
+		}
+	}
+}
+
+// readOnce reads the stream once, its deadline set first: idle from
+// now, stalledRead from now for a subscriber, or none, clearing the
+// one an earlier read armed.
+func (r mut streamReader) readOnce(buffer mut []byte) Result<int, io.Error> {
+	wait := if r.watch.IsSome() { stalledRead } else { r.idle }
+	until := r.deadline(wait)
+
+	return match r.stream {
+		Whole(socket) => {
+			if at := until {
+				socket.SetReadDeadline(at)?
+			}
+
+			return socket.Read(buffer)
+		},
+		Split(reader) => {
+			if at := until {
+				reader.SetReadDeadline(at)?
+			}
+
+			return reader.Read(buffer)
+		},
+		Taken => Ok(0),
+	}
+}
+
+// deadline returns the deadline the next read is to set, and notes
+// whether the socket is then armed: wait from now, the zero Time, which
+// is none, to clear the one an earlier read armed, or None when there
+// is nothing to set.
+func (r mut streamReader) deadline(wait time.Duration) time.Time? {
+	var none time.Time // the zero Time: no deadline
+
+	match {
+		wait > 0 => {
+			r.armed = true
+			return Some(time.Now().Add(wait))
+		},
+		r.armed => {
+			r.armed = false
+			return Some(none)
+		},
+		_ => return None,
+	}
+}
+
+// watched reports whether the reader watches a subscriber's outbox that
+// was not dropped.
+func (r ref streamReader) watched() bool {
+	return match r.watch {
+		Some(box) => box.Get().open(),
+		None => false,
+	}
+}
+
+// Write adds bytes to the buffer.
+func (w mut bufferWriter) Write(bytes ref []byte) Result<int, io.Error> {
+	w.out.Extend(bytes)
+	return Ok(len(bytes))
+}
+
+// sendReplies sends the replies out holds: to the socket in one write
+// when it is whole, or through the outbox once a subscription split it,
+// after what the outbox holds; a dropped outbox takes nothing and
+// fails.
+func sendReplies(stream mut connStream, pubsub mut (subscriptions?), out mut []byte) Result<(), io.Error> {
+	match pubsub {
+		Some(active) => {
+			active.owes = false
+			return active.box.Get().send(out)
+		},
+		None => {},
+	}
+
+	return match stream {
+		Whole(socket) => flushReplies(socket, out),
+		_ => Ok(()),
+	}
+}
+
+// bulkFrom writes a bulk string of n bytes read from r: straight to the
+// socket after the replies before it when the socket is whole, or into
+// out once it is split, so that it goes into the outbox with them.
+func bulkFrom<R: io.Reader>(stream mut connStream, out mut []byte, n i64, r mut R) Result<(), io.Error> {
+	match stream {
+		Whole(socket) => return writeBulkFrom(socket, out, n, r),
+		_ => {},
+	}
+
+	if n < 0 {
+		return Err(io.NewError("write", "", negativeLengthText, io.Other))
+	}
+
+	appendHead(out, bulkStringMark, int(n))
+	writer := bufferWriter{out: mut *out}
+	_ = io.CopyN(mut writer, r, n)?
+	out.Extend(lineEnd.Bytes())
+
+	return Ok(())
+}
+
+// subscribedOf reports whether a connection with these subscriptions is
+// in the subscribed context: it has a channel, a pattern or a shard
+// channel.
+func subscribedOf(pubsub ref (subscriptions?)) bool {
+	return match pubsub {
+		Some(active) => active.total() > 0,
+		None => false,
+	}
+}
+
+// watchOf lends the outbox a subscriber's read watches, while the
+// connection is in the subscribed context.
+func watchOf(pubsub ref (subscriptions?), subscribed bool) ref sync.Arc<outbox>? {
+	if !subscribed {
+		return None
+	}
+
+	return match pubsub {
+		Some(active) => Some(ref active.box),
+		None => None,
+	}
 }

@@ -1,0 +1,98 @@
+// Copyright (c) 2026 Arsene Gandote
+// Use of this source code is governed by the MIT License
+// that can be found in the LICENSE file.
+
+package main
+
+import (
+	"expect"
+	"net"
+	"strconv"
+	"time"
+)
+
+// The lines of PUBSUB HELP: a header, Redis's eleven, and a footer of
+// two.
+const pubsubHelpLines = 14
+
+// A message published to a channel reaches its subscriber, and PUBLISH
+// answers how many it reached.
+func TestSubscribePublish() {
+	t := open()
+	publisher := t.another()
+
+	expect.EqualText(ref t.ask("SUBSCRIBE news sport"), "*3\r\n$9\r\nsubscribe\r\n$4\r\nnews\r\n:1\r\n")
+	expect.EqualText(ref t.reply(), "*3\r\n$9\r\nsubscribe\r\n$5\r\nsport\r\n:2\r\n")
+	expect.EqualText(ref publisher.ask("PUBLISH news hi"), ":1\r\n")
+	expect.EqualText(ref t.reply(), "*3\r\n$7\r\nmessage\r\n$4\r\nnews\r\n$2\r\nhi\r\n")
+
+	expect.EqualText(ref t.ask("PSUBSCRIBE s*"), "*3\r\n$10\r\npsubscribe\r\n$2\r\ns*\r\n:3\r\n")
+	expect.EqualText(ref publisher.ask("PUBLISH sport goal"), ":2\r\n")
+	expect.EqualText(ref t.reply(), "*3\r\n$7\r\nmessage\r\n$5\r\nsport\r\n$4\r\ngoal\r\n")
+	expect.EqualText(ref t.reply(), "*4\r\n$8\r\npmessage\r\n$2\r\ns*\r\n$5\r\nsport\r\n$4\r\ngoal\r\n")
+
+	expect.EqualText(ref t.ask("SSUBSCRIBE shard"), "*3\r\n$10\r\nssubscribe\r\n$5\r\nshard\r\n:1\r\n")
+	expect.EqualText(ref publisher.ask("SPUBLISH shard x"), ":1\r\n")
+	expect.EqualText(ref t.reply(), "*3\r\n$8\r\nsmessage\r\n$5\r\nshard\r\n$1\r\nx\r\n")
+	t.end()
+}
+
+// A connection in the subscribed context is checked as Redis checks a
+// command: that it exists, its subcommand and its arguments first, then
+// whether the context allows it, by its full name; PING answers an
+// array; RESET leaves the context.
+func TestSubscribedContext() {
+	t := open()
+
+	expect.EqualText(ref t.ask("SUBSCRIBE a"), "*3\r\n$9\r\nsubscribe\r\n$1\r\na\r\n:1\r\n")
+	expect.EqualText(ref t.ask("GET k"), "-ERR Can't execute 'get': only (P|S)SUBSCRIBE / (P|S)UNSUBSCRIBE / PING / QUIT / RESET are allowed in this context\r\n")
+	expect.EqualText(ref t.ask("CONFIG GET save"), "-ERR Can't execute 'config|get': only (P|S)SUBSCRIBE / (P|S)UNSUBSCRIBE / PING / QUIT / RESET are allowed in this context\r\n")
+	expect.EqualText(ref t.ask("CONFIG NOPE"), "-ERR unknown subcommand 'NOPE'. Try CONFIG HELP.\r\n")
+	expect.EqualText(ref t.ask("GET"), "-ERR wrong number of arguments for 'get' command\r\n")
+	expect.EqualText(ref t.ask("NOPE"), "-ERR unknown command 'NOPE', with args beginning with: \r\n")
+	expect.EqualText(ref t.ask("PING"), "*2\r\n$4\r\npong\r\n$0\r\n\r\n")
+	expect.EqualText(ref t.ask("PING hi"), "*2\r\n$4\r\npong\r\n$2\r\nhi\r\n")
+
+	expect.EqualText(ref t.ask("RESET"), "+RESET\r\n")
+	expect.EqualText(ref t.ask("GET k"), "$-1\r\n")
+	expect.EqualText(ref t.ask("PING"), "+PONG\r\n")
+	t.end()
+}
+
+// PUBSUB answers the channels, the counts and its help as Redis does,
+// and refuses a subcommand it does not have or arguments one does not
+// take; INFO counts the channels and the patterns.
+func TestPubsubCommand() {
+	t := open()
+	subscriber := t.another()
+
+	expect.EqualText(ref subscriber.ask("SUBSCRIBE news.a news.b"), "*3\r\n$9\r\nsubscribe\r\n$6\r\nnews.a\r\n:1\r\n")
+	_ = subscriber.reply()
+	expect.EqualText(ref subscriber.ask("PSUBSCRIBE n*"), "*3\r\n$10\r\npsubscribe\r\n$2\r\nn*\r\n:3\r\n")
+
+	expect.EqualText(ref t.ask("PUBSUB CHANNELS news.a"), "*1\r\n$6\r\nnews.a\r\n")
+	expect.EqualText(ref t.ask("PUBSUB NUMSUB news.a other"), "*4\r\n$6\r\nnews.a\r\n:1\r\n$5\r\nother\r\n:0\r\n")
+	expect.EqualText(ref t.ask("PUBSUB NUMPAT"), ":1\r\n")
+	expect.EqualText(ref t.ask("PUBSUB SHARDCHANNELS"), "*0\r\n")
+	expect.EqualText(ref t.ask("PUBSUB SHARDNUMSUB s"), "*2\r\n$1\r\ns\r\n:0\r\n")
+	expect.True(t.ask("PUBSUB CHANNELS").HasPrefix("*2\r\n"))
+	expect.True(t.ask("PUBSUB HELP").HasPrefix(ref ("*" + strconv.Itoa(pubsubHelpLines) + "\r\n+PUBSUB <subcommand> [<arg> [value] [opt] ...]. Subcommands are:\r\n")))
+
+	expect.EqualText(ref t.ask("PUBSUB CHANNELS a b"), "-ERR unknown subcommand or wrong number of arguments for 'CHANNELS'. Try PUBSUB HELP.\r\n")
+	expect.EqualText(ref t.ask("PUBSUB NOPE"), "-ERR unknown subcommand 'NOPE'. Try PUBSUB HELP.\r\n")
+	expect.EqualText(ref t.ask("PUBSUB NUMPAT x"), "-ERR wrong number of arguments for 'pubsub|numpat' command\r\n")
+	expect.EqualText(ref t.ask("PUBSUB"), "-ERR wrong number of arguments for 'pubsub' command\r\n")
+	expect.True(t.ask("INFO").Contains("pubsub_channels:2\r\npubsub_patterns:1\r\npubsubshard_channels:0\r\n"))
+	t.end()
+}
+
+// another connects a second client to the session's server; the first
+// session ends the server.
+func (t ref session) another() session {
+	addr := expect.IsSome(t.server.Addr())
+	_, port := expect.IsOk(net.SplitHostPort(ref addr))
+	client := expect.IsOk(net.Dial(testHost, expect.IsOk(strconv.Atoi(port))))
+	_ = expect.IsOk(client.SetDeadline(time.Now().Add(replyWait)))
+
+	return session{server: t.server.Clone(), client: client, got: []byte{}}
+}

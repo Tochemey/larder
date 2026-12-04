@@ -1,0 +1,143 @@
+// Copyright (c) 2026 Arsene Gandote
+// Use of this source code is governed by the MIT License
+// that can be found in the LICENSE file.
+
+package store
+
+import "hash/maphash"
+
+// A table is a shard's keys: an index of their blocks' locations, and
+// the block store that holds the blocks.
+struct table {
+	keys    index
+	blocks  blockStore
+	scratch []byte     // a block's key and value, copied while it moves within the block store
+}
+
+// newTable returns a table with no keys, keyed by seed.
+func newTable(seed maphash.Seed) table {
+	return table{keys: newIndex(seed), blocks: newBlockStore(), scratch: []byte{}}
+}
+
+// find returns the place of key, whose hash is hash, or None when the
+// table does not hold it.
+func (t ref table) find(key ref []byte, hash u64) int? {
+	return t.keys.find(key, hash, ref t.blocks)
+}
+
+// insert puts key, which the table does not hold and whose hash is
+// hash, with value and flags, and returns its place.
+func (t mut table) insert(key ref []byte, hash u64, value ref []byte, flags u8) int {
+	location := t.blocks.allocate(flags, key, value)
+	place := t.keys.put(location, hash, ref t.blocks)
+	t.compactStep()
+
+	return place
+}
+
+// take takes the key at place out, its block freed.
+func (t mut table) take(place int) {
+	t.blocks.free(t.keys.take(place))
+	t.compactStep()
+}
+
+// key lends the key at place.
+func (t ref table) key(place int) ref []byte {
+	return t.blocks.key(t.keys.handles[place])
+}
+
+// value lends the value of the key at place.
+func (t ref table) value(place int) ref []byte {
+	return t.blocks.value(t.keys.handles[place])
+}
+
+// flags returns the flags of the key at place.
+func (t ref table) flags(place int) u8 {
+	return t.blocks.flags(t.keys.handles[place])
+}
+
+// setFlags sets the flags of the key at place.
+func (t mut table) setFlags(place int, flags u8) {
+	t.blocks.setFlags(t.keys.handles[place], flags)
+}
+
+// write makes value the value of the key at place: written over the old
+// one when it is of its length, and in a new block, the old one freed,
+// otherwise.
+func (t mut table) write(place int, value ref []byte) {
+	location := t.keys.handles[place]
+
+	if len(t.blocks.value(location)) == len(value) {
+		t.blocks.overwrite(location, value)
+		return
+	}
+
+	buffer := replace(mut t.scratch, []byte{})
+	buffer.Clear()
+	buffer.Extend(t.blocks.key(location))
+	keyLength := len(buffer)
+	buffer.Extend(value)
+
+	t.move(place, ref buffer, keyLength)
+	t.scratch = buffer
+}
+
+// extend adds value at the end of the value of the key at place, in a
+// new block, the old one freed.
+func (t mut table) extend(place int, value ref []byte) {
+	location := t.keys.handles[place]
+	buffer := replace(mut t.scratch, []byte{})
+	buffer.Clear()
+	buffer.Extend(t.blocks.key(location))
+	keyLength := len(buffer)
+	buffer.Extend(t.blocks.value(location))
+	buffer.Extend(value)
+
+	t.move(place, ref buffer, keyLength)
+	t.scratch = buffer
+}
+
+// move puts the key at place in a new block, of the key and value
+// joined in joined, the key its first keyLength bytes, with the old
+// block's flags, and frees the old block.
+func (t mut table) move(place int, joined ref []byte, keyLength int) {
+	location := t.keys.handles[place]
+	flags := t.blocks.flags(location)
+	t.blocks.free(location)
+	t.keys.handles[place] = t.blocks.allocate(flags, ref joined[0:keyLength], ref joined[keyLength:])
+	t.compactStep()
+}
+
+// compactStep moves a few live blocks out of the first chunk waiting to
+// be compacted, to the chunk being filled, pointing their slots at
+// them.
+func (t mut table) compactStep() {
+	looks := compactLooks
+
+	for moves := 0; moves < compactMoves; moves++ {
+		location, found := t.blocks.nextToMove(mut looks) ?? return
+		t.relocate(location, found)
+	}
+}
+
+// relocate moves the live block at location, whose parts are found, to
+// the chunk being filled, and points its key's slot at it.
+func (t mut table) relocate(location u32, found parts) {
+	buffer := replace(mut t.scratch, []byte{})
+	buffer.Clear()
+	buffer.Extend(ref t.blocks.chunks[int(location>>offsetBits)][found.keyStart:found.end])
+	keyLength := found.keyEnd - found.keyStart
+
+	hash := maphash.Bytes(t.keys.seed, ref buffer[0:keyLength])
+	holder := t.find(ref buffer[0:keyLength], hash)
+
+	if holder.IsNone() {
+		t.scratch = buffer // no slot names the block: it goes with its chunk
+		return
+	}
+
+	place := holder ?? 0
+	t.blocks.free(location)
+	t.keys.handles[place] = t.blocks.allocate(found.flags, ref buffer[0:keyLength], ref buffer[keyLength:])
+	t.scratch = buffer
+}

@@ -1,0 +1,915 @@
+// Copyright (c) 2026 Arsene Gandote
+// Use of this source code is governed by the MIT License
+// that can be found in the LICENSE file.
+
+package larder
+
+import (
+	"hash/maphash"
+	"set"
+	"slices"
+	"sync"
+	"time"
+)
+
+// The shards a registry spreads its channels over, a power of two, and
+// the bits of a hash that choose one.
+const registryShards = 64
+const registryMask = u64(registryShards - 1)
+
+// The first element of each array pub/sub sends, as Redis names them.
+const subscribeWord = "subscribe"
+const unsubscribeWord = "unsubscribe"
+const psubscribeWord = "psubscribe"
+const punsubscribeWord = "punsubscribe"
+const ssubscribeWord = "ssubscribe"
+const sunsubscribeWord = "sunsubscribe"
+const messageWord = "message"
+const pmessageWord = "pmessage"
+const smessageWord = "smessage"
+
+// The most outboxes a connection's list of those it is to flush keeps
+// room for once they are flushed: a fan-out larger than this gives its
+// room back.
+const owedKept = 1024
+
+// The elements of a confirmation, of a message and of a pattern's
+// message.
+const confirmationLength = 3
+const messageLength = 3
+const patternMessageLength = 4
+
+// What a connection in the subscribed context is told of a command it
+// may not run, as Redis tells it, the command's name between the two
+// parts.
+const subscribedOnlyStart = "ERR Can't execute '"
+const subscribedOnlyEnd = "': only (P|S)SUBSCRIBE / (P|S)UNSUBSCRIBE / PING / QUIT / RESET are allowed in this context"
+
+// A PubSub is the channels and patterns of a server's subscribers, as
+// Redis's publish and subscribe has them: a handler's SUBSCRIBE gives
+// a connection to Subscribe, and its PUBLISH calls Publish, which sends
+// the message to every connection subscribed to the channel, or to a
+// pattern that matches it. It is a handle: a clone is the same
+// registry, so every connection's task holds one.
+//
+// A connection's first subscription splits its socket: its task goes
+// on reading its commands, and what it is sent, its replies and the
+// messages published to it, goes through an outbox, in that order. A
+// publisher puts the message in each subscriber's outbox, which never
+// waits on a socket, and, once its batch of commands is run, writes the
+// outboxes it is to flush, in its own task, so that a batch published
+// reaches a subscriber in one write and an idle subscriber has no task
+// but its own. A subscriber whose socket does not take a write within
+// ten seconds, SetWriteWait's time, is dropped, and so is one whose
+// outbox reaches 32 MiB.
+//
+//	pubsub := larder.NewPubSub()
+//	pubsub.Subscribe(conn, cmd)                               // SUBSCRIBE news
+//	n := pubsub.Publish(conn, "news".Bytes(), "hello".Bytes()) // PUBLISH news hello
+struct PubSub impl Clone {
+	state sync.Arc<pubsubState> // the registry every clone shares
+}
+
+// Clone returns a handle to the same PubSub.
+func (p ref PubSub) Clone() PubSub {
+	return PubSub{state: p.state.Clone()}
+}
+
+// SetWriteWait sets how long a write to the socket of a connection that
+// subscribes from now on may take before the connection is dropped, ten
+// seconds when it is not set; a wait of zero or less is not taken. A
+// task that flushes a subscriber waits that long at most on it, so a
+// publisher waits that long on each subscriber that reads nothing, once,
+// since the subscriber is then dropped.
+func (p ref PubSub) SetWriteWait(wait time.Duration) {
+	if wait > 0 {
+		p.state.Get().writeWait.Store(int(wait))
+	}
+}
+
+// Subscribe subscribes conn to the channels cmd names after its name,
+// SUBSCRIBE's, and answers each as Redis does: subscribe, the channel,
+// and the count of the connection's channels and patterns.
+func (p ref PubSub) Subscribe<C>(conn mut Conn<C>, cmd ref Command) {
+	p.subscribeAll(conn, Channels, cmd)
+}
+
+// Psubscribe subscribes conn to the patterns cmd names, PSUBSCRIBE's,
+// each answered with psubscribe, the pattern and the count.
+func (p ref PubSub) Psubscribe<C>(conn mut Conn<C>, cmd ref Command) {
+	p.subscribeAll(conn, Patterns, cmd)
+}
+
+// Ssubscribe subscribes conn to the shard channels cmd names,
+// SSUBSCRIBE's, each answered with ssubscribe, the channel and the
+// count of the connection's shard channels.
+func (p ref PubSub) Ssubscribe<C>(conn mut Conn<C>, cmd ref Command) {
+	p.subscribeAll(conn, ShardChannels, cmd)
+}
+
+// Unsubscribe takes conn out of the channels cmd names, UNSUBSCRIBE's,
+// or out of every channel it has when cmd names none, each answered
+// with unsubscribe, the channel and the count left; one with a null
+// channel when it had none to leave.
+func (p ref PubSub) Unsubscribe<C>(conn mut Conn<C>, cmd ref Command) {
+	p.unsubscribeAll(conn, Channels, cmd)
+}
+
+// Punsubscribe takes conn out of the patterns cmd names, PUNSUBSCRIBE's,
+// or out of all of them, as Unsubscribe does channels.
+func (p ref PubSub) Punsubscribe<C>(conn mut Conn<C>, cmd ref Command) {
+	p.unsubscribeAll(conn, Patterns, cmd)
+}
+
+// Sunsubscribe takes conn out of the shard channels cmd names,
+// SUNSUBSCRIBE's, or out of all of them, as Unsubscribe does channels.
+func (p ref PubSub) Sunsubscribe<C>(conn mut Conn<C>, cmd ref Command) {
+	p.unsubscribeAll(conn, ShardChannels, cmd)
+}
+
+// Reset takes conn out of every channel, pattern and shard channel it
+// has, with no answer, as RESET does.
+func (p ref PubSub) Reset<C>(conn mut Conn<C>) {
+	match conn.pubsub {
+		Some(active) => active.leaveEverything(),
+		None => {},
+	}
+}
+
+// Publish sends message to every connection subscribed to channel, in
+// the order they subscribed, then to every connection subscribed to a
+// pattern channel matches, the patterns in the order they were first
+// subscribed to, and returns how many it sent to: a connection counted
+// once for the channel and once for each matching pattern it has, one
+// dropped not at all. conn is the publishing connection: the message is
+// copied into each subscriber's outbox, and the outboxes it is to flush
+// are written once its batch of commands is run.
+func (p ref PubSub) Publish<C>(conn mut Conn<C>, channel ref []byte, message ref []byte) int {
+	return p.publishTo(channel, message, mut conn.owed)
+}
+
+// PublishNow is Publish from outside a connection, a program's own
+// task: it writes the subscribers' outboxes before it returns. A write
+// cut short by a cancel of the task's scope, a task.Within's deadline
+// among them, drops its subscriber.
+func (p ref PubSub) PublishNow(channel ref []byte, message ref []byte) int {
+	owed := []sync.Arc<outbox>{}
+	count := p.publishTo(channel, message, mut owed)
+	flushAll(mut owed)
+
+	return count
+}
+
+// Spublish sends message to every connection subscribed to the shard
+// channel, which no pattern reaches, and returns how many it sent to;
+// conn is the publishing connection, as Publish's.
+func (p ref PubSub) Spublish<C>(conn mut Conn<C>, channel ref []byte, message ref []byte) int {
+	return p.state.Get().shardChannels.deliver(channel, message, smessageWord, mut conn.owed)
+}
+
+// SpublishNow is Spublish from outside a connection.
+func (p ref PubSub) SpublishNow(channel ref []byte, message ref []byte) int {
+	owed := []sync.Arc<outbox>{}
+	count := p.state.Get().shardChannels.deliver(channel, message, smessageWord, mut owed)
+	flushAll(mut owed)
+
+	return count
+}
+
+// Channels returns the channels that have a subscriber, those pattern
+// matches when it is given, for PUBSUB CHANNELS.
+func (p ref PubSub) Channels(pattern (ref []byte)?) [][]byte {
+	return p.state.Get().channels.names(pattern)
+}
+
+// ShardChannels returns the shard channels that have a subscriber,
+// those pattern matches when it is given, for PUBSUB SHARDCHANNELS.
+func (p ref PubSub) ShardChannels(pattern (ref []byte)?) [][]byte {
+	return p.state.Get().shardChannels.names(pattern)
+}
+
+// NumSub returns the number of connections subscribed to channel, those
+// subscribed to a pattern not counted, for PUBSUB NUMSUB.
+func (p ref PubSub) NumSub(channel ref []byte) int {
+	return p.state.Get().channels.subscriberCount(channel)
+}
+
+// ShardNumSub returns the number of connections subscribed to the shard
+// channel, for PUBSUB SHARDNUMSUB.
+func (p ref PubSub) ShardNumSub(channel ref []byte) int {
+	return p.state.Get().shardChannels.subscriberCount(channel)
+}
+
+// NumPat returns the number of patterns that have a subscriber whose
+// connection has not ended or been dropped, for PUBSUB NUMPAT and
+// INFO's pubsub_patterns.
+func (p ref PubSub) NumPat() int {
+	patterns := p.state.Get().patterns.Read()
+	count := 0
+
+	for _, entry := range patterns.Get() {
+		if anyLive(ref entry.subscribers) {
+			count++
+		}
+	}
+
+	return count
+}
+
+// NumChannels returns the number of channels that have a subscriber,
+// for INFO's pubsub_channels.
+func (p ref PubSub) NumChannels() int {
+	return p.state.Get().channels.channelCount()
+}
+
+// NumShardChannels returns the number of shard channels that have a
+// subscriber, for INFO's pubsubshard_channels.
+func (p ref PubSub) NumShardChannels() int {
+	return p.state.Get().shardChannels.channelCount()
+}
+
+// publishTo is Publish's work, the outboxes to flush added to owed.
+func (p ref PubSub) publishTo(channel ref []byte, message ref []byte, owed mut []sync.Arc<outbox>) int {
+	state := p.state.Get()
+	count := state.channels.deliver(channel, message, messageWord, owed)
+
+	if state.patternCount.Load() == 0 {
+		return count // no pattern: the patterns' lock is not taken
+	}
+
+	taken, refused := state.deliverPatterns(channel, message, owed)
+
+	if refused {
+		state.prunePatterns()
+	}
+
+	return count + taken
+}
+
+// subscribeAll subscribes conn to each name cmd gives after its own,
+// in kind, splitting its socket first if it was not.
+func (p ref PubSub) subscribeAll<C>(conn mut Conn<C>, kind namespace, cmd ref Command) {
+	p.enter(conn)
+
+	match conn.pubsub {
+		Some(active) => {
+			for i := 1; i < cmd.Len(); i++ {
+				active.join(kind, cmd.Arg(i) ?? break)
+			}
+		},
+		None => {},
+	}
+}
+
+// unsubscribeAll takes conn out of each name cmd gives after its own,
+// in kind, or out of all it has when cmd gives none. A connection that
+// never subscribed is answered as one with no subscription, its socket
+// left whole.
+func (p ref PubSub) unsubscribeAll<C>(conn mut Conn<C>, kind namespace, cmd ref Command) {
+	match conn.pubsub {
+		Some(active) => {
+			active.queueReplies(mut conn.out)
+
+			if cmd.Len() == 1 {
+				active.leaveEvery(kind)
+			} else {
+				for i := 1; i < cmd.Len(); i++ {
+					active.leave(kind, cmd.Arg(i) ?? break)
+				}
+			}
+		},
+		None => {
+			if cmd.Len() == 1 {
+				conn.out.Extend(ref confirmation(kind, false, None, 0))
+				return
+			}
+
+			for i := 1; i < cmd.Len(); i++ {
+				conn.out.Extend(ref confirmation(kind, false, cmd.Arg(i), 0))
+			}
+		},
+	}
+}
+
+// enter makes conn a subscriber's connection the first time it
+// subscribes: its socket split, its write half put in an outbox, and
+// its subscriptions made, empty; every time, the replies it holds go
+// into its outbox first, so that they come before what it is sent next.
+func (p ref PubSub) enter<C>(conn mut Conn<C>) {
+	if conn.pubsub.IsNone() {
+		match replace(mut conn.stream, Taken) {
+			Whole(socket) => {
+				reader, writer := socket.Split()
+				conn.stream = Split(reader)
+				number := p.state.Get().connections.Add(1)
+				conn.pubsub = Some(subscriptions{pubsub: p.Clone(), connection: number, box: newOutbox(writer, time.Duration(p.state.Get().writeWait.Load())), owes: false, channels: set.New(), patterns: set.New(), shardChannels: set.New()})
+			},
+			other => {
+				conn.stream = other
+				return
+			},
+		}
+	}
+
+	match conn.pubsub {
+		Some(active) => active.queueReplies(mut conn.out),
+		None => {},
+	}
+}
+
+// What a PubSub's clones share: the channels, the shard channels, the
+// patterns, the count of patterns, which a publish reads before it
+// takes the patterns' lock, the numbers connections are given, and how
+// long a subscriber's write may wait, in nanoseconds.
+struct pubsubState {
+	channels      channelRegistry
+	shardChannels channelRegistry
+	patterns      sync.RwLock<[]patternEntry>
+	patternCount  sync.Counter
+	connections   sync.Counter
+	writeWait     sync.Counter
+}
+
+// registryOf lends the registry of kind, channels or shard channels.
+func (s ref pubsubState) registryOf(kind namespace) ref channelRegistry {
+	return match kind {
+		ShardChannels => ref s.shardChannels,
+		_ => ref s.channels,
+	}
+}
+
+// deliverPatterns sends message to the subscribers of every pattern
+// channel matches, and returns how many took it and whether one refused
+// it, dropped or ending.
+func (s ref pubsubState) deliverPatterns(channel ref []byte, message ref []byte, owed mut []sync.Arc<outbox>) (int, bool) {
+	patterns := s.patterns.Read()
+	taken := 0
+	refused := false
+
+	for _, entry := range patterns.Get() {
+		if !MatchPattern(ref entry.pattern, channel) {
+			continue
+		}
+
+		sent, dropped := deliverTo(ref entry.subscribers, ref patternMessage(ref entry.pattern, channel, message), owed)
+		taken += sent
+		refused = refused || dropped
+	}
+
+	return (taken, refused)
+}
+
+// prunePatterns takes the subscribers whose outbox was dropped out of
+// every pattern, and a pattern left with none out of the list.
+func (s ref pubsubState) prunePatterns() {
+	patterns := s.patterns.Write()
+	entries := patterns.Get()
+
+	for i := len(entries) - 1; i >= 0; i-- {
+		if pruneList(mut entries[i].subscribers) {
+			_ = entries.Remove(i)
+			_ = s.patternCount.Add(-1)
+		}
+	}
+}
+
+// A channelRegistry holds each channel's subscribers in the order they
+// came, its channels spread over shards by their hash, each shard
+// under its own lock; a channel with no subscriber is not in it.
+struct channelRegistry {
+	shards []sync.RwLock<map[string][]subscriber>
+	seed   maphash.Seed
+}
+
+// shardOf lends the shard that holds channel.
+func (r ref channelRegistry) shardOf(channel ref []byte) ref sync.RwLock<map[string][]subscriber> {
+	return ref r.shards[int(maphash.Bytes(r.seed, channel)&registryMask)]
+}
+
+// deliver sends message to the channel's subscribers, as an array of
+// word, the channel and the message, and returns how many took it; the
+// subscribers whose outbox was dropped are taken out after.
+func (r ref channelRegistry) deliver(channel ref []byte, message ref []byte, word ref string, owed mut []sync.Arc<outbox>) int {
+	taken, refused := r.deliverLocked(channel, message, word, owed)
+
+	if refused {
+		r.prune(channel)
+	}
+
+	return taken
+}
+
+// deliverLocked is deliver's sending, under the shard's read lock.
+func (r ref channelRegistry) deliverLocked(channel ref []byte, message ref []byte, word ref string, owed mut []sync.Arc<outbox>) (int, bool) {
+	shard := r.shardOf(channel).Read()
+	subscribers := shard.Get().Get(channel.Text()) ?? return (0, false)
+	return deliverTo(subscribers, ref channelMessage(word, channel, message), owed)
+}
+
+// prune takes the channel's subscribers whose outbox was dropped out,
+// and the channel out when none is left.
+func (r ref channelRegistry) prune(channel ref []byte) {
+	shard := r.shardOf(channel).Write()
+	channels := shard.Get()
+
+	if list := channels.GetMut(channel.Text()) {
+		if pruneList(list) {
+			_ = channels.Remove(channel.Text())
+		}
+	}
+}
+
+// names returns the channels that have a subscriber not dropped, those
+// pattern matches when it is given.
+func (r ref channelRegistry) names(pattern (ref []byte)?) [][]byte {
+	found := [][]byte{}
+
+	for _, shard := range r.shards {
+		channels := shard.Read()
+
+		for name, subscribers := range channels.Get() {
+			if !anyLive(subscribers) {
+				continue
+			}
+
+			match pattern {
+				Some(glob) => {
+					if !MatchPattern(glob, name.Bytes()) {
+						continue
+					}
+				},
+				None => {},
+			}
+
+			found.Push(name.Bytes().Clone())
+		}
+	}
+
+	return found
+}
+
+// subscriberCount returns the number of the channel's subscribers not
+// dropped.
+func (r ref channelRegistry) subscriberCount(channel ref []byte) int {
+	shard := r.shardOf(channel).Read()
+
+	return match shard.Get().Get(channel.Text()) {
+		Some(subscribers) => liveCount(subscribers),
+		None => 0,
+	}
+}
+
+// channelCount returns the number of channels that have a subscriber
+// not dropped.
+func (r ref channelRegistry) channelCount() int {
+	count := 0
+
+	for _, shard := range r.shards {
+		channels := shard.Read()
+
+		for _, subscribers := range channels.Get() {
+			if anyLive(subscribers) {
+				count++
+			}
+		}
+	}
+
+	return count
+}
+
+// A subscriber in a registry: its connection's number and its outbox.
+struct subscriber {
+	connection int
+	box        sync.Arc<outbox>
+}
+
+// A pattern and its subscribers, in the order they came.
+struct patternEntry {
+	pattern     []byte
+	subscribers []subscriber
+}
+
+// The subscriptions of a connection whose socket is split, which it
+// alone changes: the PubSub it subscribed through, its number there,
+// its outbox, whether a push of its own is to be flushed at the end of
+// its batch, and its channels, patterns and shard channels, each in the
+// order it subscribed. Dropped with its connection, it takes them all
+// out of the PubSub and finishes the outbox.
+struct subscriptions impl Drop {
+	pubsub        PubSub
+	connection    int
+	box           sync.Arc<outbox>
+	owes          bool
+	channels      set.Set<string>
+	patterns      set.Set<string>
+	shardChannels set.Set<string>
+}
+
+// Drop takes the connection out of every name it has, and sends what
+// its outbox holds.
+func (s mut subscriptions) Drop() {
+	s.end(true)
+}
+
+// count returns the count a confirmation of kind gives: the channels
+// and patterns together, or the shard channels.
+func (s ref subscriptions) count(kind namespace) int {
+	return match kind {
+		ShardChannels => s.shardChannels.Len(),
+		_ => s.channels.Len() + s.patterns.Len(),
+	}
+}
+
+// total returns every subscription of the connection, which is in the
+// subscribed context while it has one.
+func (s ref subscriptions) total() int {
+	return s.channels.Len() + s.patterns.Len() + s.shardChannels.Len()
+}
+
+// queueReplies puts the replies out holds in the outbox, and leaves out
+// empty.
+func (s mut subscriptions) queueReplies(out mut []byte) {
+	if len(out) == 0 {
+		return
+	}
+
+	s.note(s.box.Get().pushOwn(out))
+	emptyBuffer(out)
+}
+
+// note notes a push of the connection's own, whose outbox it flushes at
+// the end of its batch, whoever else is to: that task may wait on
+// another subscriber's socket meanwhile.
+func (s mut subscriptions) note(result pushed) {
+	if result != Refused {
+		s.owes = true
+	}
+}
+
+// flush writes the outbox for the connection's own pushes, once its
+// batch is run.
+func (s mut subscriptions) flush() {
+	if s.owes {
+		s.owes = false
+		s.box.Get().flush()
+	}
+}
+
+// end takes the connection out of every name it has, so that no
+// publish finds it again, then ends its outbox, sending what it holds
+// when send is true and letting it go otherwise.
+func (s mut subscriptions) end(send bool) {
+	s.leaveEverything()
+	s.box.Get().finish(send)
+}
+
+// join subscribes the connection to name in kind and answers it; a name
+// it has already is answered and held once. The answer is put in the
+// outbox under the registry's lock, so that it comes before any message
+// the subscription brings.
+func (s mut subscriptions) join(kind namespace, name ref []byte) {
+	key := name.Text().Clone()
+
+	if !s.setOf(kind).Insert(key.Clone()) {
+		s.note(s.box.Get().pushOwn(ref confirmation(kind, true, Some(name), s.count(kind))))
+		return
+	}
+
+	answer := confirmation(kind, true, Some(name), s.count(kind))
+	result := s.register(kind, name, key, ref answer)
+	s.note(result)
+}
+
+// register adds the connection to name's subscribers in kind, and puts
+// answer in the outbox under the registry's lock.
+func (s ref subscriptions) register(kind namespace, name ref []byte, key string, answer ref []byte) pushed {
+	me := subscriber{connection: s.connection, box: s.box.Clone()}
+	state := s.pubsub.state.Get()
+
+	match kind {
+		Patterns => {
+			patterns := state.patterns.Write()
+			entries := patterns.Get()
+
+			match patternPlace(ref *entries, name) {
+				Some(at) => entries[at].subscribers.Push(me),
+				None => {
+					entries.Push(patternEntry{pattern: name.Clone(), subscribers: []subscriber{me}})
+					_ = state.patternCount.Add(1)
+				},
+			}
+
+			return s.box.Get().pushOwn(answer)
+		},
+		_ => {
+			shard := state.registryOf(kind).shardOf(name).Write()
+			shard.Get().GetOrInsert(key, []subscriber{}).Push(me)
+
+			return s.box.Get().pushOwn(answer)
+		},
+	}
+}
+
+// leave takes the connection out of name in kind and answers it, with
+// the count left; a name it does not have is answered too. The answer
+// is put in the outbox under the registry's lock, so that no message of
+// the name comes after it.
+func (s mut subscriptions) leave(kind namespace, name ref []byte) {
+	if !s.setOf(kind).Remove(name.Text()) {
+		s.note(s.box.Get().pushOwn(ref confirmation(kind, false, Some(name), s.count(kind))))
+		return
+	}
+
+	answer := confirmation(kind, false, Some(name), s.count(kind))
+	result := s.unregister(kind, name, Some(answer))
+	s.note(result)
+}
+
+// leaveEvery takes the connection out of every name it has in kind,
+// each answered in the order it subscribed, or answers once with a
+// null name when it has none.
+func (s mut subscriptions) leaveEvery(kind namespace) {
+	names := replace(mut *s.setOf(kind), set.New())
+
+	if names.Len() == 0 {
+		s.note(s.box.Get().pushOwn(ref confirmation(kind, false, None, s.count(kind))))
+		return
+	}
+
+	left := names.Len()
+
+	for name := range ref names {
+		left--
+		answer := confirmation(kind, false, Some(name.Bytes()), s.count(kind)+left)
+		result := s.unregister(kind, name.Bytes(), Some(answer))
+		s.note(result)
+	}
+}
+
+// leaveEverything takes the connection out of every channel, pattern
+// and shard channel it has, with no answer.
+func (s mut subscriptions) leaveEverything() {
+	s.leaveAll(Channels)
+	s.leaveAll(Patterns)
+	s.leaveAll(ShardChannels)
+}
+
+// leaveAll takes the connection out of every name it has in kind, with
+// no answer.
+func (s mut subscriptions) leaveAll(kind namespace) {
+	names := replace(mut *s.setOf(kind), set.New())
+
+	for name := range ref names {
+		_ = s.unregister(kind, name.Bytes(), None)
+	}
+}
+
+// unregister takes the connection out of name's subscribers in kind,
+// and the name out of the registry when none is left, and puts answer
+// in the outbox under the registry's lock.
+func (s ref subscriptions) unregister(kind namespace, name ref []byte, answer ([]byte)?) pushed {
+	state := s.pubsub.state.Get()
+
+	match kind {
+		Patterns => {
+			patterns := state.patterns.Write()
+			entries := patterns.Get()
+
+			if at := patternPlace(ref *entries, name) {
+				if leaveList(mut entries[at].subscribers, s.connection) {
+					_ = entries.Remove(at)
+					_ = state.patternCount.Add(-1)
+				}
+			}
+
+			return s.pushAnswer(answer)
+		},
+		_ => {
+			shard := state.registryOf(kind).shardOf(name).Write()
+			channels := shard.Get()
+
+			if list := channels.GetMut(name.Text()) {
+				if leaveList(list, s.connection) {
+					_ = channels.Remove(name.Text())
+				}
+			}
+
+			return s.pushAnswer(answer)
+		},
+	}
+}
+
+// pushAnswer puts answer in the outbox, when there is one.
+func (s ref subscriptions) pushAnswer(answer ([]byte)?) pushed {
+	return match answer {
+		Some(bytes) => s.box.Get().pushOwn(ref bytes),
+		None => Pending,
+	}
+}
+
+// setOf lends the connection's names of kind.
+func (s mut subscriptions) setOf(kind namespace) mut set.Set<string> {
+	return match kind {
+		Channels => mut s.channels,
+		Patterns => mut s.patterns,
+		ShardChannels => mut s.shardChannels,
+	}
+}
+
+// What a delivery did: how many outboxes took the frame, and whether
+// one refused it.
+struct deliveries {
+	taken   int
+	refused bool
+}
+
+// count counts what a push into box did, adding box to owed when the
+// push is to flush it: a dropped outbox took nothing and is not
+// counted.
+func (d mut deliveries) count(result pushed, box ref sync.Arc<outbox>, owed mut []sync.Arc<outbox>) {
+	match result {
+		Pending => d.taken++,
+		PendingToFlush => {
+			d.taken++
+			owed.Push(box.Clone())
+		},
+		Dropped => {
+			d.refused = true
+			owed.Push(box.Clone()) // its flush ends the connection's sending
+		},
+		Refused => d.refused = true,
+	}
+}
+
+// The three kinds of subscription.
+enum namespace impl Copy, Eq {
+	Channels
+	Patterns
+	ShardChannels
+}
+
+// NewPubSub returns a PubSub with no subscriber, its channels hashed
+// under a seed of its own.
+func NewPubSub() PubSub {
+	state := pubsubState{channels: newChannelRegistry(), shardChannels: newChannelRegistry(), patterns: sync.NewRwLock([]patternEntry{}), patternCount: sync.NewCounter(0), connections: sync.NewCounter(0), writeWait: sync.NewCounter(int(stalledWrite))}
+	return PubSub{state: sync.NewArc(state)}
+}
+
+// AllowedSubscribed reports whether a connection in the subscribed
+// context may run the command of name, given in lower case: SUBSCRIBE,
+// SSUBSCRIBE, PSUBSCRIBE, UNSUBSCRIBE, SUNSUBSCRIBE, PUNSUBSCRIBE,
+// PING, QUIT and RESET, as Redis allows them.
+func AllowedSubscribed(name ref string) bool {
+	return match *name {
+		"subscribe" | "ssubscribe" | "psubscribe" | "unsubscribe" | "sunsubscribe" | "punsubscribe" | "ping" | "quit" | "reset" => true,
+		_ => false,
+	}
+}
+
+// newChannelRegistry returns a registry with no channel, hashed under a
+// seed of its own.
+func newChannelRegistry() channelRegistry {
+	shards := []sync.RwLock<map[string][]subscriber>{}
+
+	for i := 0; i < registryShards; i++ {
+		shards.Push(sync.NewRwLock(map[string][]subscriber{}))
+	}
+
+	return channelRegistry{shards: shards, seed: maphash.MakeSeed()}
+}
+
+// deliverTo puts a copy of frame in each subscriber's outbox, adds the
+// outboxes the caller is to flush to owed, and returns how many took it
+// and whether one refused it.
+func deliverTo(subscribers ref []subscriber, frame ref []byte, owed mut []sync.Arc<outbox>) (int, bool) {
+	tally := deliveries{taken: 0, refused: false}
+
+	for _, target := range subscribers {
+		tally.count(target.box.Get().push(frame), ref target.box, owed)
+	}
+
+	return (tally.taken, tally.refused)
+}
+
+// flushAll writes each outbox in owed, and empties owed, giving back
+// the room of a fan-out over owedKept.
+func flushAll(owed mut []sync.Arc<outbox>) {
+	for i := 0; i < len(owed); i++ {
+		owed[i].Get().flush()
+	}
+
+	if cap(owed) > owedKept {
+		*owed = []sync.Arc<outbox>{}
+		return
+	}
+
+	owed.Clear()
+}
+
+// liveCount returns the number of subscribers whose outbox is open:
+// their connection not ended and not dropped.
+func liveCount(subscribers ref []subscriber) int {
+	count := 0
+
+	for _, held := range subscribers {
+		if held.box.Get().open() {
+			count++
+		}
+	}
+
+	return count
+}
+
+// anyLive reports whether one of subscribers has an open outbox.
+func anyLive(subscribers ref []subscriber) bool {
+	for _, held := range subscribers {
+		if held.box.Get().open() {
+			return true
+		}
+	}
+
+	return false
+}
+
+// patternPlace returns the place of pattern's entry, or None.
+func patternPlace(entries ref []patternEntry, pattern ref []byte) int? {
+	for i, entry := range entries {
+		if slices.Equal(ref entry.pattern, pattern) {
+			return Some(i)
+		}
+	}
+
+	return None
+}
+
+// leaveList takes the subscriber of connection out of list, and
+// reports whether the list is left empty.
+func leaveList(list mut []subscriber, connection int) bool {
+	for i := 0; i < len(list); i++ {
+		if list[i].connection == connection {
+			_ = list.Remove(i)
+			break
+		}
+	}
+
+	return len(list) == 0
+}
+
+// pruneList takes the subscribers whose outbox is no longer open out of
+// list, and reports whether the list is left empty.
+func pruneList(list mut []subscriber) bool {
+	for i := len(list) - 1; i >= 0; i-- {
+		if !list[i].box.Get().open() {
+			_ = list.Remove(i)
+		}
+	}
+
+	return len(list) == 0
+}
+
+// confirmation returns the answer to a subscription of kind, or to its
+// end when joined is false: the word, the name or a null, and count.
+func confirmation(kind namespace, joined bool, name (ref []byte)?, count int) []byte {
+	word := match kind {
+		Channels => if joined { subscribeWord } else { unsubscribeWord },
+		Patterns => if joined { psubscribeWord } else { punsubscribeWord },
+		ShardChannels => if joined { ssubscribeWord } else { sunsubscribeWord },
+	}
+
+	frame := []byte{}
+	AppendArray(mut frame, confirmationLength)
+	AppendBulkString(mut frame, ref word)
+
+	match name {
+		Some(given) => AppendBulk(mut frame, given),
+		None => AppendNull(mut frame),
+	}
+
+	AppendInt(mut frame, i64(count))
+	return frame
+}
+
+// channelMessage returns the array a channel's subscriber is sent: the
+// word, the channel and the message.
+func channelMessage(word ref string, channel ref []byte, message ref []byte) []byte {
+	frame := []byte{}
+	AppendArray(mut frame, messageLength)
+	AppendBulkString(mut frame, word)
+	AppendBulk(mut frame, channel)
+	AppendBulk(mut frame, message)
+
+	return frame
+}
+
+// patternMessage returns the array a pattern's subscriber is sent:
+// pmessage, the pattern, the channel and the message.
+func patternMessage(pattern ref []byte, channel ref []byte, message ref []byte) []byte {
+	frame := []byte{}
+	AppendArray(mut frame, patternMessageLength)
+	AppendBulkString(mut frame, pmessageWord)
+	AppendBulk(mut frame, pattern)
+	AppendBulk(mut frame, channel)
+	AppendBulk(mut frame, message)
+
+	return frame
+}

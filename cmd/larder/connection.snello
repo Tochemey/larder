@@ -11,6 +11,8 @@ import (
 
 // The replies and errors of the connection's commands, Redis's words.
 const pong = "PONG"
+const subscribedPong = "pong"
+const subscribedPongLength = 2
 const ok = "OK"
 const databaseRangeText = "ERR DB index is out of range"
 const indexRangeText = "ERR value is out of range, value must between -2147483648 and 2147483647"
@@ -25,18 +27,25 @@ const largestIndex i64 = 2147483647
 const firstNameByte byte = '!'
 const lastNameByte byte = '~'
 
-// The arguments each subcommand of CLIENT takes, its command's name and
-// its own among them.
-const setNameArguments = 3
-const getNameArguments = 2
-const setInfoArguments = 4
-
-// ping answers PONG, or its argument when it has one.
+// ping answers PONG, or its argument when it has one; a connection in
+// the subscribed context is answered an array, pong and the argument or
+// an empty one, as Redis answers it.
 func ping(s ref server, conn mut larder.Conn<client>, cmd ref larder.Command) {
+	if cmd.Len() > 2 {
+		writeArity(mut conn, "ping")
+		return
+	}
+
+	if conn.Subscribed() {
+		conn.WriteArray(subscribedPongLength)
+		conn.WriteBulkString(subscribedPong)
+		conn.WriteBulk(argument(cmd, 1))
+		return
+	}
+
 	match cmd.Len() {
 		1 => conn.WriteString(pong),
-		2 => conn.WriteBulk(argument(cmd, 1)),
-		_ => writeArity(mut conn, "ping"),
+		_ => conn.WriteBulk(argument(cmd, 1)),
 	}
 }
 
@@ -67,28 +76,13 @@ func selectDatabase(s ref server, conn mut larder.Conn<client>, cmd ref larder.C
 }
 
 // clientCommand serves CLIENT SETNAME, GETNAME and SETINFO, which a
-// client library sends as it connects.
+// client library sends as it connects; the server has checked the
+// subcommand and its arity.
 func clientCommand(s ref server, conn mut larder.Conn<client>, cmd ref larder.Command) {
 	match {
-		cmd.ArgIs(1, "setname") => {
-			match cmd.Len() == setNameArguments {
-				true => setName(mut conn, argument(cmd, 2)),
-				false => writeArity(mut conn, "client|setname"),
-			}
-		},
-		cmd.ArgIs(1, "getname") => {
-			match cmd.Len() == getNameArguments {
-				true => getName(mut conn),
-				false => writeArity(mut conn, "client|getname"),
-			}
-		},
-		cmd.ArgIs(1, "setinfo") => {
-			match cmd.Len() == setInfoArguments {
-				true => conn.WriteString(ok),
-				false => writeArity(mut conn, "client|setinfo"),
-			}
-		},
-		_ => writeUnknownSubcommand(mut conn, cmd, "CLIENT"),
+		cmd.ArgIs(1, "setname") => setName(mut conn, argument(cmd, 2)),
+		cmd.ArgIs(1, "getname") => getName(mut conn),
+		_ => conn.WriteString(ok), // SETINFO, which the server takes and keeps nothing of
 	}
 }
 

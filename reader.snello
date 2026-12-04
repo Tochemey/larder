@@ -106,7 +106,7 @@ func (b mut commandBuffer) readBatch<R: io.Reader>(r mut R) Result<(), Failure> 
 				return Err(failure)
 			}
 
-			b.start += end.consumed // empty lines, skipped
+			b.start += end.consumed // empty lines and arrays of no element, skipped
 		}
 
 		b.fill(mut r)?

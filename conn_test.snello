@@ -10,15 +10,39 @@ import (
 )
 
 // A detached connection is the handler's: it is told the server let it
-// go, and reads and answers on its own.
+// go, and reads and answers on its own, first the commands that came
+// with DETACH.
 func TestServeDetach() {
 	server, log := startServer()
 	client := dialServer(ref server)
 
-	send(mut client, "DETACH\r\nECHO\r\n")
-	expect.EqualSlice(ref readReplies(mut client, 2), ref []string{"+detached\r\n", "$4\r\nECHO\r\n"})
+	send(mut client, "DETACH\r\nECHO\r\nEND\r\n")
+	expect.EqualSlice(ref readReplies(mut client, 3), ref []string{"+detached\r\n", "$4\r\nECHO\r\n", "$3\r\nEND\r\n"})
 
 	time.Sleep(settleTime)
 	expect.ContainsElem(ref lines(ref log), "closed: detached")
+	_ = expect.IsOk(server.Close())
+}
+
+// A detached connection's reads wait as long as the handler chooses:
+// the server's idle time, set by the read that brought DETACH, is
+// cleared by its first read of the socket, whether or not a command
+// that came with DETACH was read before it.
+func TestServeDetachClearsDeadline() {
+	server, _ := startServer()
+	server.SetIdleClose(shortIdle)
+	alone := dialServer(ref server)
+	followed := dialServer(ref server)
+
+	send(mut alone, "DETACH\r\n")
+	expect.EqualSlice(ref readReplies(mut alone, 1), ref []string{"+detached\r\n"})
+	send(mut followed, "DETACH\r\nONE\r\n")
+	expect.EqualSlice(ref readReplies(mut followed, 2), ref []string{"+detached\r\n", "$3\r\nONE\r\n"})
+
+	time.Sleep(2 * shortIdle)
+	send(mut alone, "END\r\n")
+	expect.EqualSlice(ref readReplies(mut alone, 1), ref []string{"$3\r\nEND\r\n"})
+	send(mut followed, "TWO\r\nEND\r\n")
+	expect.EqualSlice(ref readReplies(mut followed, 2), ref []string{"$3\r\nTWO\r\n", "$3\r\nEND\r\n"})
 	_ = expect.IsOk(server.Close())
 }

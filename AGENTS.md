@@ -32,8 +32,10 @@ make fmt      # snello fmt over every Snello file
 
 | Path | Contents |
 |---|---|
-| `*.snello` | Package `larder`: the protocol, its parser and its replies, and the framework of a server, `Handler`, `Server`, `Conn` and `ServeMux` |
+| `*.snello` | Package `larder`: the protocol, its parser and its replies, the framework of a server, `Handler`, `Server`, `Conn` and `ServeMux`, and publish and subscribe, `PubSub` |
 | `store/` | Package `larder/store`: the keyspace, its shards, strings, expiry and sorted sets on a B-tree that counts its items |
 | `cmd/larder/` | The server: its command line, its table of commands, and each command, a file for each group |
+| `bench/` | The benchmark's own clients, `subscribers` and `publishers`, each a program with its tests |
 | `docs/design.md` | The design |
-| `.github/workflows/` | `test.yml` installs the Snello release `SNELLO_VERSION` names and runs `make check`, `make test` and `make build`; `commitlint.yml` and `pr-title-checker.yml` hold commits and titles to Conventional Commits |
+| `docs/benchmarks.md` | Larder against Valkey, every row with the machine and the commands, the rows Larder loses first |
+| `.github/workflows/` | `test.yml` installs the Snello release `SNELLO_VERSION` names, the least Larder runs on, and runs `make check`, `make test` and `make build`; `commitlint.yml` and `pr-title-checker.yml` hold commits and titles to Conventional Commits |

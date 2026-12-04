@@ -21,20 +21,27 @@ const maxCommandName = 64
 const arityPrefix = "ERR wrong number of arguments for '"
 const arityEnd = "' command"
 
+// What joins a command's name and its subcommand's in a full name,
+// "client|setname".
+const subcommandMark = "|"
+
 // The distance from an upper-case ASCII letter to its lower case.
 const caseDistance byte = 'a' - 'A'
 
-// A server is the handler of every connection: the keys, and the table
-// of the commands it serves.
+// A server is the handler of every connection: the keys, the channels
+// and patterns of its subscribers, and the table of the commands it
+// serves.
 struct server impl larder.Handler<client> {
-	keys     store.Store
-	commands map[string]command
-	started  time.Time
+	keys        store.Store
+	pubsub      larder.PubSub
+	commands    map[string]command
+	subcommands map[string]int     // each subcommand's arity, by its full name, "client|setname"
+	started     time.Time
 }
 
 // newServer returns the handler that serves keys.
 func newServer(keys store.Store) server {
-	return server{keys: keys, commands: commandTable(), started: time.Now()}
+	return server{keys: keys, pubsub: larder.NewPubSub(), commands: commandTable(), subcommands: subcommandTable(), started: time.Now()}
 }
 
 // ServeRESP serves cmd by the command its name names, once its number
@@ -66,7 +73,47 @@ func (s ref server) ServeRESP(conn mut larder.Conn<client>, cmd ref larder.Comma
 		return
 	}
 
+	match {
+		found.container && cmd.Len() > 1 => {
+			if !subcommandHolds(mut conn, cmd, key, ref s.subcommands) {
+				return
+			}
+		},
+		conn.Subscribed() && !larder.AllowedSubscribed(key) => {
+			conn.WriteSubscribedOnly(key)
+			return
+		},
+		_ => {},
+	}
+
 	found.serve(s, mut conn, cmd)
+}
+
+// subcommandHolds checks a command that has subcommands as Redis checks
+// one, after the command's own arity: that it has the subcommand cmd
+// names, that the subcommand's arity holds, and that a connection in the
+// subscribed context may run it, named in full, "pubsub|channels"; it
+// answers the first that fails and reports false. subcommands holds
+// each subcommand's arity by its full name.
+func subcommandHolds(conn mut larder.Conn<client>, cmd ref larder.Command, name ref string, subcommands ref map[string]int) bool {
+	fullName := *name + subcommandMark + argument(cmd, 1).Text().ToLower()
+
+	arity := *(subcommands.Get(ref fullName) ?? {
+		writeUnknownSubcommand(mut conn, cmd, ref name.ToUpper())
+		return false
+	})
+
+	if !arityHolds(arity, cmd.Len()) {
+		writeArity(mut conn, ref fullName)
+		return false
+	}
+
+	if conn.Subscribed() && !larder.AllowedSubscribed(name) {
+		conn.WriteSubscribedOnly(ref fullName)
+		return false
+	}
+
+	return true
 }
 
 // A client is what the server keeps for each connection.
@@ -78,8 +125,9 @@ struct client {
 // arguments it takes, its name among them: exactly arity when it is
 // positive, at least -arity when it is negative, as Redis counts them.
 struct command {
-	serve func(s ref server, conn mut larder.Conn<client>, cmd ref larder.Command)
-	arity int
+	serve     func(s ref server, conn mut larder.Conn<client>, cmd ref larder.Command)
+	arity     int
+	container bool                                                                     // it has subcommands, each in the server's table of them
 }
 
 // arityHolds reports whether count arguments are what arity asks for.
@@ -108,7 +156,7 @@ func commandTable() map[string]command {
 		"echo": command{serve: echo, arity: 2},
 		"quit": command{serve: quit, arity: -1},
 		"select": command{serve: selectDatabase, arity: 2},
-		"client": command{serve: clientCommand, arity: -2},
+		"client": command{serve: clientCommand, arity: -2, container: true},
 		"get": command{serve: get, arity: 2},
 		"set": command{serve: set, arity: -3},
 		"setnx": command{serve: setIfAbsent, arity: 3},
@@ -140,7 +188,39 @@ func commandTable() map[string]command {
 		"zcard": command{serve: zcard, arity: 2},
 		"zrange": command{serve: zrange, arity: -4},
 		"info": command{serve: info, arity: -1},
-		"config": command{serve: config, arity: -2},
-		"command": command{serve: commandCommand, arity: -1},
+		"config": command{serve: config, arity: -2, container: true},
+		"command": command{serve: commandCommand, arity: -1, container: true},
+		"subscribe": command{serve: subscribe, arity: -2},
+		"psubscribe": command{serve: psubscribe, arity: -2},
+		"ssubscribe": command{serve: ssubscribe, arity: -2},
+		"unsubscribe": command{serve: unsubscribe, arity: -1},
+		"punsubscribe": command{serve: punsubscribe, arity: -1},
+		"sunsubscribe": command{serve: sunsubscribe, arity: -1},
+		"publish": command{serve: publish, arity: 3},
+		"spublish": command{serve: spublish, arity: 3},
+		"pubsub": command{serve: pubsubCommand, arity: -2, container: true},
+		"reset": command{serve: reset, arity: 1},
+	}
+}
+
+// subcommandTable returns the arity of every subcommand of a container
+// command, by its full name, as Redis's table counts it. It is a table
+// of its own, not a map inside each command's entry, since a map whose
+// values hold maps is freed through a recursion the stack analysis
+// cannot bound, which gives every task a large stack.
+func subcommandTable() map[string]int {
+	return map[string]int{
+		"client|setname": 3,
+		"client|getname": 2,
+		"client|setinfo": 4,
+		"config|get": -3,
+		"command|count": 2,
+		"command|docs": -2,
+		"pubsub|channels": -2,
+		"pubsub|numsub": -2,
+		"pubsub|numpat": 2,
+		"pubsub|shardchannels": -2,
+		"pubsub|shardnumsub": -2,
+		"pubsub|help": 2,
 	}
 }

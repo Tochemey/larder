@@ -25,6 +25,9 @@ const settleTime = 20 * time.Millisecond
 const shortIdle = 50 * time.Millisecond
 const replyWait = 5 * time.Second
 
+// The command that ends the probe's reading of a detached connection.
+const detachedEnd = "END"
+
 // A probe is the tests' handler: it answers a few commands, counts the
 // commands of each connection in its context, and logs what its hooks
 // are told.
@@ -72,14 +75,27 @@ func (p ref probe) Detached(conn DetachedConn<int>) {
 	conn.WriteString("detached")
 	_ = conn.Flush()
 
-	name := match conn.ReadCommand() {
-		Ok(cmd) => cmd.Name().Clone(), // a command lends the connection, so its name is copied before the reply is written
-		Err(_) => []byte{},
+	for {
+		name := nextName(mut conn) ?? break
+		conn.WriteBulk(ref name)
+		_ = conn.Flush()
+
+		if name.Text() == detachedEnd {
+			break
+		}
 	}
 
-	conn.WriteBulk(ref name)
-
 	_ = conn.Close()
+}
+
+// nextName reads a detached connection's next command and returns its
+// name, copied, since a command lends the connection, or None when the
+// read fails.
+func nextName(conn mut DetachedConn<int>) ([]byte)? {
+	return match conn.ReadCommand() {
+		Ok(cmd) => Some(cmd.Name().Clone()),
+		Err(_) => None,
+	}
 }
 
 // record adds a line to the probe's log.
@@ -112,7 +128,7 @@ func TestServeProtocolError() {
 	server, log := startServer()
 	client := dialServer(ref server)
 
-	send(mut client, "PING\r\n*0\r\n")
+	send(mut client, "PING\r\n*x\r\n")
 	expect.EqualSlice(ref readReplies(mut client, 2), ref []string{"+PONG\r\n", "-ERR Protocol error: invalid multibulk length\r\n"})
 	expect.True(isClosed(mut client))
 

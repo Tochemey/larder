@@ -90,10 +90,12 @@ struct SetOutcome {
 //
 //	found := keys.Get(key, func(value ref []byte) { out.Extend(value) })?
 func (s ref Store) Get(key ref []byte, read func(value ref []byte)) Result<bool, Failure> {
-	guard := s.shardOf(key).Read()
-	found := guard.Get().live(key, s.clock) ?? return Ok(false)
+	lock, hash := s.locate(key)
+	guard := lock.Read()
+	held := guard.Get()
+	place := held.live(key, hash, s.clock) ?? return Ok(false)
 
-	read(found.value.text()?)
+	read(held.textAt(place)?)
 	return Ok(true)
 }
 
@@ -101,32 +103,31 @@ func (s ref Store) Get(key ref []byte, read func(value ref []byte)) Result<bool,
 // writing nothing, when options ask for the old value and the key holds
 // no string.
 func (s ref Store) Set(key ref []byte, value ref []byte, options SetOptions) Result<SetOutcome, Failure> {
-	guard := s.shardOf(key).Write()
+	lock, hash := s.locate(key)
+	guard := lock.Write()
 	shard := guard.Get()
 	var old ([]byte)? = None
 
-	match shard.liveMut(key, s.clock) {
-		Some(found) => {
+	match shard.liveMut(key, hash, s.clock) {
+		Some(place) => {
 			if options.Previous {
-				old = Some(found.value.text()?.Clone())
+				old = Some(shard.textAt(place)?.Clone())
 			}
 
 			if options.When == IfAbsent {
 				return Ok(SetOutcome{Written: false, Old: old})
 			}
 
-			found.deadline = options.Expiry.deadline(found.deadline, s.clock)
-			found.overwrite(value)
-
-			deadline := found.deadline
-			shard.track(key, deadline)
+			deadline := options.Expiry.deadline(shard.deadlineAt(place), s.clock)
+			shard.writeText(place, value)
+			shard.setDeadline(place, deadline)
 		},
 		None => {
 			if options.When == IfPresent {
 				return Ok(SetOutcome{Written: false, Old: None})
 			}
 
-			shard.put(key, entry{value: text(value.Clone()), deadline: options.Expiry.deadline(noDeadline, s.clock)})
+			_ = shard.insert(key, hash, value, false, options.Expiry.deadline(noDeadline, s.clock))
 		},
 	}
 
@@ -137,14 +138,15 @@ func (s ref Store) Set(key ref []byte, value ref []byte, options SetOptions) Res
 // missing. It fails with WrongKind, taking nothing out, when the key
 // holds no string.
 func (s ref Store) GetDelete(key ref []byte) Result<([]byte)?, Failure> {
-	guard := s.shardOf(key).Write()
+	lock, hash := s.locate(key)
+	guard := lock.Write()
 	shard := guard.Get()
-	found := shard.liveMut(key, s.clock) ?? return Ok(None)
-	buf := found.value.textMut()?
-	bytes := replace(mut *buf, []byte{})
-	_ = shard.remove(key)
+	place := shard.liveMut(key, hash, s.clock) ?? return Ok(None)
 
-	return Ok(Some(bytes))
+	value := shard.textAt(place)?.Clone()
+	shard.removeAt(place)
+
+	return Ok(Some(value))
 }
 
 // Append adds value at the end of the string under key, or sets it when
@@ -152,31 +154,31 @@ func (s ref Store) GetDelete(key ref []byte) Result<([]byte)?, Failure> {
 // WrongKind when the key holds no string, and with TooLarge when the
 // string would grow past 512 MB.
 func (s ref Store) Append(key ref []byte, value ref []byte) Result<int, Failure> {
-	guard := s.shardOf(key).Write()
+	lock, hash := s.locate(key)
+	guard := lock.Write()
 	shard := guard.Get()
 
-	found := shard.liveMut(key, s.clock) ?? {
-		shard.put(key, entry{value: text(value.Clone()), deadline: noDeadline})
+	place := shard.liveMut(key, hash, s.clock) ?? {
+		_ = shard.insert(key, hash, value, false, noDeadline)
 		return Ok(len(value))
 	}
 
-	buf := found.value.textMut()?
-
-	if len(buf)+len(value) > maxValueLength {
+	if len(shard.textAt(place)?)+len(value) > maxValueLength {
 		return Err(TooLarge)
 	}
 
-	buf.Extend(value)
-	return Ok(len(buf))
+	return shard.appendText(place, value)
 }
 
 // Length returns the length of the string under key, 0 when the key is
 // missing. It fails with WrongKind when the key holds no string.
 func (s ref Store) Length(key ref []byte) Result<int, Failure> {
-	guard := s.shardOf(key).Read()
-	found := guard.Get().live(key, s.clock) ?? return Ok(0)
+	lock, hash := s.locate(key)
+	guard := lock.Read()
+	held := guard.Get()
+	place := held.live(key, hash, s.clock) ?? return Ok(0)
 
-	return Ok(len(found.value.text()?))
+	return Ok(len(held.textAt(place)?))
 }
 
 // Increment adds by to the integer under key, a missing key holding 0,
@@ -185,26 +187,27 @@ func (s ref Store) Length(key ref []byte) Result<int, Failure> {
 // string is not an integer in a 64-bit integer's range, and Overflow
 // when the sum would leave that range.
 func (s ref Store) Increment(key ref []byte, by i64) Result<i64, Failure> {
-	guard := s.shardOf(key).Write()
+	lock, hash := s.locate(key)
+	guard := lock.Write()
 	shard := guard.Get()
 
-	found := shard.liveMut(key, s.clock) ?? {
-		digits := []byte{}
+	digits := []byte{}
+
+	place := shard.liveMut(key, hash, s.clock) ?? {
 		_ = strconv.AppendInt(mut digits, int(by), decimal)
-		shard.put(key, entry{value: text(digits), deadline: noDeadline})
+		_ = shard.insert(key, hash, ref digits, false, noDeadline)
 		return Ok(by)
 	}
 
-	buf := found.value.textMut()?
-	n := ParseInteger(buf) ?? return Err(NotInteger)
+	n := ParseInteger(shard.textAt(place)?) ?? return Err(NotInteger)
 
 	if (by > 0 && n > i64(mostPositive)-by) || (by < 0 && n < -i64(mostPositive)-1-by) {
 		return Err(Overflow)
 	}
 
 	sum := n + by
-	buf.Clear()
-	_ = strconv.AppendInt(mut buf, int(sum), decimal)
+	_ = strconv.AppendInt(mut digits, int(sum), decimal)
+	shard.writeText(place, ref digits)
 
 	return Ok(sum)
 }

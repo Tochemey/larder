@@ -203,14 +203,14 @@ func setOptions(cmd ref larder.Command) Result<store.SetOptions, string> {
 	options := store.SetOptions{}
 	absent := false
 	present := false
-	keep := false
+	keepExpiry := false
 	var form expiryForm? = None
 	expiryAt := 0
 	i := firstSetOption
 
 	for i < cmd.Len() {
 		if written := expiryFormOf(cmd, i) {
-			if i+1 >= cmd.Len() || keep || (form ?? written) != written {
+			if i+1 >= cmd.Len() || keepExpiry || (form ?? written) != written {
 				return Err(syntaxText.Clone())
 			}
 
@@ -224,7 +224,7 @@ func setOptions(cmd ref larder.Command) Result<store.SetOptions, string> {
 			cmd.ArgIs(i, "nx") && !present => absent = true,
 			cmd.ArgIs(i, "xx") && !absent => present = true,
 			cmd.ArgIs(i, "get") => options.Previous = true,
-			cmd.ArgIs(i, "keepttl") && form.IsNone() => keep = true,
+			cmd.ArgIs(i, "keepttl") && form.IsNone() => keepExpiry = true,
 			_ => return Err(syntaxText.Clone()),
 		}
 
@@ -239,7 +239,7 @@ func setOptions(cmd ref larder.Command) Result<store.SetOptions, string> {
 
 	options.Expiry = match form {
 		Some(written) => store.After(expiryOf(argument(cmd, expiryAt), written)?),
-		None => if keep { store.Keep } else { store.Never },
+		None => if keepExpiry { store.Keep } else { store.Never },
 	}
 
 	return Ok(options)

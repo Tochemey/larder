@@ -12,7 +12,6 @@ package main
 
 import (
 	"cli"
-	"fmt"
 	"net"
 	"os"
 	"os/signal"
@@ -21,6 +20,8 @@ import (
 
 	"larder"
 	"store"
+
+	"x/log"
 )
 
 // How often the keys past their expiry that nobody reads are taken out.
@@ -34,13 +35,44 @@ const tcpNetwork = "tcp"
 // The status the program ends with when it cannot serve.
 const failedStatus = 1
 
+// logLevel defines the various log levels larder can handle
+enum logLevel impl Copy {
+	Debug
+	Info
+	Warn
+	Error
+}
+
+// logFormat defines the logging format used by larder logger
+enum logFormat impl Copy {
+	Text
+	JSON
+}
+
 // Options is the server's command line.
 struct Options @cli.Help("Larder, a data store that speaks Redis's protocol.") {
-	Bind   string        = "127.0.0.1" @cli.Short('b') @cli.Help("the address to listen on; 0.0.0.0 for every one")
-	Port   int           = 6379        @cli.Short('p') @cli.Help("the port to listen on")
-	Unix   string                      @cli.Help("the path of a Unix socket to listen on, in place of the address and port")
-	Shards int           = 64          @cli.Help("how many shards the keys are spread over, taken up to a power of two")
-	Idle   time.Duration               @cli.Help("close a connection that sends nothing for this long; 0 never")
+	Bind      string        = "127.0.0.1" @cli.Short('b') @cli.Help("the address to listen on; 0.0.0.0 for every one")
+	Port      int           = 6379        @cli.Short('p') @cli.Help("the port to listen on")
+	Unix      string                      @cli.Help("the path of a Unix socket to listen on, in place of the address and port")
+	Shards    int           = 64          @cli.Help("how many shards the keys are spread over, taken up to a power of two")
+	Idle      time.Duration               @cli.Help("close a connection that sends nothing for this long; 0 never")
+	LogLevel  logLevel?                   @cli.Help("the least a line is written at; info when not given")
+	LogFormat logFormat?                  @cli.Help("the form of a line; text when not given")
+}
+
+// newLogger returns the logger the options ask for, on standard error.
+func newLogger(options ref Options) log.Logger {
+	logger := match options.LogFormat ?? Text {
+		Text => log.NewText(os.Stderr()),
+		JSON => log.NewJSON(os.Stderr()),
+	}
+
+	return logger.Level(match options.LogLevel ?? Info {
+		Debug => log.DebugLevel,
+		Info => log.InfoLevel,
+		Warn => log.WarnLevel,
+		Error => log.ErrorLevel,
+	})
 }
 
 func main() {
@@ -52,20 +84,25 @@ func main() {
 		},
 	}
 
+	// construct the logger from the options
+	logger := newLogger(ref options)
+
 	keys := store.New(options.Shards)
 	spawn sweep(keys.Clone())
 
 	network, address := listenAddress(ref options)
-	service := larder.NewServerNetwork<server, client>(ref network, ref address, newServer(keys))
+	service := larder.NewServerNetwork<server, client>(ref network, ref address, newServer(keys, logger.Clone()))
 	service.SetIdleClose(options.Idle)
 
 	stop := signal.Notify(signal.Interrupt, signal.Terminate)
-	spawn closeOnSignal(stop, service.Clone())
+	spawn closeOnSignal(stop, service.Clone(), logger.Clone())
+
+	logger.Info().Str("network", network).Str("address", address).Int("shards", options.Shards).Msg("starting Larder server... :)")
 
 	match service.ListenAndServe() {
-		Ok(_) => {},
+		Ok(_) => logger.Info().Msg("Larder server is stopped..."),
 		Err(failure) => {
-			fmt.Fprintln(mut os.Stderr(), "larder:", failure)
+			logger.Error().Err(ref failure).Str("address", ref address).Msg("cannot serve")
 			os.Exit(failedStatus)
 		},
 	}
@@ -91,7 +128,8 @@ func sweep(keys store.Store) {
 
 // closeOnSignal closes the server when the program is asked to end, so
 // that every connection is ended and told before it does.
-func closeOnSignal(stop <-chan signal.Signal, service larder.Server<server, client>) {
+func closeOnSignal(stop <-chan signal.Signal, service larder.Server<server, client>, logger log.Logger) {
 	_ = <-stop
+	logger.Info().Msg("stopping")
 	_ = service.Close()
 }

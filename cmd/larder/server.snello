@@ -5,10 +5,13 @@
 package main
 
 import (
+	"io"
 	"time"
 
 	"larder"
 	"store"
+
+	"x/log"
 )
 
 // The longest command name: a name is looked up by its lower case
@@ -37,11 +40,41 @@ struct server impl larder.Handler<client> {
 	commands    map[string]command
 	subcommands map[string]int     // each subcommand's arity, by its full name, "client|setname"
 	started     time.Time
+	logger      log.Logger
 }
 
 // newServer returns the handler that serves keys.
-func newServer(keys store.Store) server {
-	return server{keys: keys, pubsub: larder.NewPubSub(), commands: commandTable(), subcommands: subcommandTable(), started: time.Now()}
+func newServer(keys store.Store, logger log.Logger) server {
+	return server{
+		keys: keys,
+		pubsub: larder.NewPubSub(),
+		commands: commandTable(),
+		subcommands: subcommandTable(),
+		started: time.Now(),
+		logger: logger,
+	}
+}
+
+// Accept logs a connection as it is accepted, and takes it.
+func (s ref server) Accept(conn mut larder.Conn<client>) bool {
+	s.logger.Debug().Str("client", conn.RemoteAddr()).Msg("connected")
+	return true
+}
+
+// Closed logs a connection's end: at WarnLevel when something went wrong,
+// a protocol error or a read that failed, and at DebugLevel when the
+// client or the handler ended it, it was idle too long or the server is
+// closing.
+func (s ref server) Closed(conn mut larder.Conn<client>, reason larder.Failure?) {
+	match ref reason {
+		Some(failure) => s.logger.WithLevel(levelOf(failure)).Str("client", conn.RemoteAddr()).Err(failure).Msg("connection ended"),
+		None => s.logger.Debug().Str("client", conn.RemoteAddr()).Msg("disconnected"),
+	}
+}
+
+// AcceptError logs an accept that failed, after which the server goes on.
+func (s ref server) AcceptError(failure ref io.Error) {
+	s.logger.Error().Err(failure).Msg("cannot accept a connection")
 }
 
 // ServeRESP serves cmd by the command its name names, once its number
@@ -87,6 +120,15 @@ func (s ref server) ServeRESP(conn mut larder.Conn<client>, cmd ref larder.Comma
 	}
 
 	found.serve(s, mut conn, cmd)
+}
+
+// levelOf returns the level a connection ended by failure is logged at:
+// the server ends one that is idle, and every one as it closes, which are
+// no one's mistake.
+func levelOf(failure ref larder.Failure) log.Level {
+	cause := failure.Cause() ?? return log.WarnLevel
+	expected := cause.Kind() == io.TimedOut || cause.Kind() == io.Cancelled
+	return if expected { log.DebugLevel } else { log.WarnLevel }
 }
 
 // subcommandHolds checks a command that has subcommands as Redis checks

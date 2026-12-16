@@ -19,7 +19,7 @@ A larder is the cool store room beside a kitchen where food is kept ready to han
 
 ## Running the server
 
-Larder is built with Snello, 0.1.0-beta.3 or later. [Install Snello](https://github.com/snello-lang/snello#install) first, then build the server and run it:
+Larder is built with Snello, 0.1.0-rc.0 or later. [Install Snello](https://github.com/snello-lang/snello#install) first, then build the server and run it:
 
 ```sh
 git clone https://github.com/Tochemey/larder
@@ -34,12 +34,14 @@ It listens on `127.0.0.1:6379`, and `redis-cli` and any client library connect t
 Usage: larder [OPTIONS]
 
 Options:
-  -b, --bind <BIND>      the address to listen on; 0.0.0.0 for every one [default: 127.0.0.1]
-  -p, --port <PORT>      the port to listen on [default: 6379]
-      --unix <UNIX>      the path of a Unix socket to listen on, in place of the address and port
-      --shards <SHARDS>  how many shards the keys are spread over, taken up to a power of two [default: 64]
-      --idle <IDLE>      close a connection that sends nothing for this long; 0 never
-  -h, --help             print this help
+  -b, --bind <BIND>              the address to listen on; 0.0.0.0 for every one [default: 127.0.0.1]
+  -p, --port <PORT>              the port to listen on [default: 6379]
+      --unix <UNIX>              the path of a Unix socket to listen on, in place of the address and port
+      --shards <SHARDS>          how many shards the keys are spread over, taken up to a power of two [default: 64]
+      --idle <IDLE>              close a connection that sends nothing for this long; 0 never
+      --log-level <LOG_LEVEL>    the least a line is written at; info when not given [possible values: debug, info, warn, error]
+      --log-format <LOG_FORMAT>  the form of a line; text when not given [possible values: text, json]
+  -h, --help                     print this help
 ```
 
 Larder has no password and no TLS: keep it on the loopback address, a private network or a Unix socket. Ctrl-C or `SIGTERM` closes every connection and ends it.

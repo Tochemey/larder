@@ -41,7 +41,7 @@ func (p ref probe) ServeRESP(conn mut Conn<int>, cmd ref Command) {
 
 	match {
 		cmd.Is("ping") => conn.WriteString("PONG"),
-		cmd.Is("echo") => conn.WriteBulk(cmd.Arg(1) ?? ref []byte{}),
+		cmd.Is("echo") => conn.WriteBulk(cmd.Arg(1) ?? "".Bytes()),
 		cmd.Is("count") => conn.WriteInt(count),
 		cmd.Is("quit") => {
 			conn.WriteString("OK")

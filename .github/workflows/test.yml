@@ -25,7 +25,7 @@ permissions:
   contents: read
 
 env:
-  SNELLO_VERSION: 0.1.0-beta.3
+  SNELLO_VERSION: 0.1.0-rc.0
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}

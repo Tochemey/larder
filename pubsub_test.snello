@@ -54,8 +54,8 @@ func (b ref broker) ServeRESP(conn mut Conn<()>, cmd ref Command) {
 		cmd.Is("unsubscribe") => b.pubsub.Unsubscribe(conn, cmd),
 		cmd.Is("punsubscribe") => b.pubsub.Punsubscribe(conn, cmd),
 		cmd.Is("sunsubscribe") => b.pubsub.Sunsubscribe(conn, cmd),
-		cmd.Is("publish") => conn.WriteInt(b.pubsub.Publish(conn, cmd.Arg(1) ?? ref []byte{}, cmd.Arg(2) ?? ref []byte{})),
-		cmd.Is("spublish") => conn.WriteInt(b.pubsub.Spublish(conn, cmd.Arg(1) ?? ref []byte{}, cmd.Arg(2) ?? ref []byte{})),
+		cmd.Is("publish") => conn.WriteInt(b.pubsub.Publish(conn, cmd.Arg(1) ?? "".Bytes(), cmd.Arg(2) ?? "".Bytes())),
+		cmd.Is("spublish") => conn.WriteInt(b.pubsub.Spublish(conn, cmd.Arg(1) ?? "".Bytes(), cmd.Arg(2) ?? "".Bytes())),
 		cmd.Is("reset") => {
 			b.pubsub.Reset(conn)
 			conn.WriteString("RESET")

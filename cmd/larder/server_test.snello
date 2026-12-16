@@ -7,12 +7,15 @@ package main
 import (
 	"expect"
 	"net"
+	"os"
 	"strconv"
 	"strings"
 	"time"
 
 	"larder"
 	"store"
+
+	"x/log"
 )
 
 // The address the tests' servers listen on, a port the system picks,
@@ -75,7 +78,7 @@ func TestLowerASCII() {
 
 // open starts a server in a task of its own and connects to it.
 func open() session {
-	server := larder.NewServer<server, client>(testAddress, newServer(store.New(testShards)))
+	server := larder.NewServer<server, client>(testAddress, newServer(store.New(testShards), log.NewText(os.Stderr()).Level(log.ErrorLevel)))
 	spawn serve(server.Clone())
 
 	for server.Addr().IsNone() {

@@ -37,7 +37,11 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: read
+    env: # for Snello's installer too, which checks what a build needs, where a bare Ubuntu has no cc
+      CC: clang
+      CLANG: clang
     strategy:
+      fail-fast: false # a platform that fails hides no other's failure; publish needs them all
       matrix:
         include:
           - { platform: linux-amd64, os: ubuntu-latest, container: "ubuntu:22.04" }
@@ -81,8 +85,6 @@ jobs:
           echo "$SNELLO_INSTALL" >> "$GITHUB_PATH"
       - name: Build
         env:
-          CC: clang
-          CLANG: clang
           TAG: ${{ github.event_name == 'push' && github.ref_name || '' }}
         run: sh release/build.sh
       - name: Check the binary in the archive

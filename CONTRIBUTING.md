@@ -30,11 +30,15 @@ make fmt      # lay out every Snello file with snello fmt
 ## What a change needs
 
 - **Tests.** Every `.snello` file has its tests in a `_test.snello` file beside it; a fix comes with the test that failed without it. A command of the server is tested over a connection, its replies compared with Redis's byte for byte.
-- **Redis's behavior.** A command answers as Redis answers, its errors word for word; where Larder differs, the README says so.
+- **Redis's behavior.** A command answers as Redis answers, its errors word for word; where Larder differs, [docs/commands.md](docs/commands.md) says so.
 - **Never a panic** on what a client sends or a program passes: a value that may be missing is an option, an operation that may fail returns a `Result`.
 - **No recursion** on a path a connection's task runs, since it would give every task a large stack: a tree is walked with a stack of its own.
 - **Measured.** A change made for speed shows its numbers against `main` and against Valkey, on the same machine, named with its system and compilers, and [docs/benchmarks.md](docs/benchmarks.md) is updated when a row changes, the rows Larder loses first.
 - **The style** is Snello's: [chapter 27 of its book](https://github.com/snello-lang/snello/blob/main/_docs/book/27-writing-snello.md). Constants at the top of a file, each struct followed by its methods, exported before unexported, names in full words, and `make fmt` before every commit. Every `.snello` file starts with the license header.
+
+## Releases
+
+A release is a tag that a maintainer pushes. First, in a pull request, the version in `cmd/larder/info.snello` is raised. Once it is merged, the tag `vX.Y.Z` on `main` starts the [release workflow](.github/workflows/release.yml), which builds the server on each platform with `release/build.sh`, checks that each answers a client with `release/smoke.sh`, writes the release notes with `release/notes.sh`, and publishes. The notes are the version's section of `CHANGELOG.md`, `## vX.Y.Z`, when there is one, and otherwise the commits since the last tag, so a commit's subject is written for whoever reads them. A version with a hyphen, `0.1.0-rc.0`, is published as a pre-release. Started by hand from the Actions tab, it does all of that, shows the notes in the run's summary, and publishes nothing.
 
 ## Commits and pull requests
 

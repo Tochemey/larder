@@ -37,5 +37,8 @@ make fmt      # snello fmt over every Snello file
 | `cmd/larder/` | The server: its command line, its table of commands, and each command, a file for each group |
 | `bench/` | The benchmark's own clients, `subscribers` and `publishers`, each a program with its tests |
 | `docs/design.md` | The design |
+| `docs/commands.md` | The commands the server answers, and where it differs from Redis |
+| `docs/library.md` | The two packages, for a program that imports them |
 | `docs/benchmarks.md` | Larder against Valkey, every row with the machine and the commands, the rows Larder loses first |
-| `.github/workflows/` | `test.yml` installs the Snello release `SNELLO_VERSION` names, the least Larder runs on, and runs `make check`, `make test` and `make build`; `commitlint.yml` and `pr-title-checker.yml` hold commits and titles to Conventional Commits |
+| `release/` | `build.sh` packs the server for the machine it runs on, `smoke.sh` checks that a binary answers, `notes.sh` writes the release notes, and `install.sh` and `install.ps1` are the one-line installs, served from `main` |
+| `.github/workflows/` | `release.yml` builds, checks and publishes the server for each platform on a tag; `test.yml` installs the Snello release `SNELLO_VERSION` names, the least Larder runs on, and runs `make check`, `make test` and `make build`; `commitlint.yml` and `pr-title-checker.yml` hold commits and titles to Conventional Commits |

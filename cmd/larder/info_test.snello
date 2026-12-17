@@ -16,7 +16,7 @@ func TestInfo() {
 	expect.EqualText(ref t.ask("SET k v"), "+OK\r\n")
 	reply := t.ask("INFO")
 	expect.Contains(ref reply, "redis_version:7.2.0\r\n")
-	expect.Contains(ref reply, "larder_version:0.1.0\r\n")
+	expect.Contains(ref reply, ref ("larder_version:" + version + "\r\n"))
 	expect.Contains(ref reply, "db0:keys=1\r\n")
 
 	t.end()

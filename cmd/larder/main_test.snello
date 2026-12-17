@@ -9,6 +9,15 @@ import (
 	"expect"
 )
 
+// The version is asked for by its flag, and a server is started without it.
+func TestVersionAsked() {
+	asked := expect.IsOk(cli.Parse<Options>(ref []string{"larder".Clone(), "--version".Clone()}))
+	expect.True(asked.Version)
+
+	started := expect.IsOk(cli.Parse<Options>(ref []string{"larder".Clone()}))
+	expect.False(started.Version)
+}
+
 // The command line's defaults listen on the loopback address at Redis's
 // port, and a Unix socket's path takes the place of both.
 func TestListenAddress() {

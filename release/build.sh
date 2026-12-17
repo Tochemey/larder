@@ -9,9 +9,9 @@
 # The version is the one cmd/larder/info.snello gives, and TAG, when it
 # is set, must be that version after a v.
 #
-# The release workflow runs it on a machine of each platform. The binary
-# runs on systems as old as the one it is built on, so the workflow
-# builds the Linux ones on Ubuntu 22.04. Needs Snello and clang.
+# The release workflow runs it on a machine of each platform, and for
+# Linux on Debian 12, since a binary may need a C library as new as the
+# one it is built with. Needs Snello and clang.
 #
 #	sh release/build.sh
 set -eu

@@ -50,7 +50,8 @@ else # the page of the latest release is at its tag
     case $tag in
         v*) ;;
         *) # no release yet: the newest pre-release, which that page leaves out
-            tag=$(fetch "https://api.github.com/repos/$repo/releases?per_page=1" | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' | head -1)
+            newest=$(fetch "https://api.github.com/repos/$repo/releases?per_page=1") || fail "GitHub did not say what the newest release is: name one, LARDER_VERSION=0.1.0"
+            tag=$(printf '%s\n' "$newest" | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' | head -1)
             [ -n "$tag" ] || fail "there is no release yet at https://github.com/$repo/releases"
             ;;
     esac
@@ -78,8 +79,11 @@ tar -xzf "$work/$archive" -C "$work"
 mkdir -p "$directory"
 cp "$work/$name/larder" "$directory/larder.new"
 chmod 755 "$directory/larder.new"
+if ! version=$("$directory/larder.new" --version); then # the one installed before stays
+    rm -f "$directory/larder.new"
+    fail "$name does not start on this machine: it needs macOS 14.4, or a Linux with glibc 2.35, or later"
+fi
 mv -f "$directory/larder.new" "$directory/larder" # a server that runs keeps the binary it started with
-version=$("$directory/larder" --version) || fail "the binary does not start here: the release needs glibc 2.35 or later on Linux"
 say "installed $version into $directory"
 case ":$PATH:" in
     *":$directory:"*) ;;

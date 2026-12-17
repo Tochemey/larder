@@ -5,8 +5,8 @@
 # Dependabot keeps the actions every workflow pins by commit current:
 # one pull request a week, early on Monday, its commit a Conventional
 # Commit of type ci, ci(deps): bump ..., which commitlint.config.mjs
-# lets through. The module requires nothing a bot knows: Larder
-# depends on Snello's standard library alone.
+# lets through. What snello.mod requires no bot knows, and snello
+# update raises it by hand.
 version: 2
 updates:
   - package-ecosystem: github-actions

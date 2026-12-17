@@ -22,7 +22,7 @@ Windows, in PowerShell:
 irm https://raw.githubusercontent.com/Tochemey/larder/main/release/install.ps1 | iex
 ```
 
-Nothing else is needed: the binary runs without Snello. It wants macOS 14.4, Windows 10, or a Linux with glibc 2.35 (Ubuntu 22.04, Debian 12), or later. The archives are on the [releases page](https://github.com/Tochemey/larder/releases).
+Nothing else is needed: the binary runs without Snello. It is supported on macOS 14.4, Windows 10, Ubuntu 24.04 and Debian 13, or later, and on any other Linux with glibc 2.39 or later. The archives are on the [releases page](https://github.com/Tochemey/larder/releases).
 
 ## Run
 
@@ -67,7 +67,7 @@ On one core, Valkey's `GET` is ahead. [Benchmarks](docs/benchmarks.md) has every
 
 ## Build from source
 
-With [Snello](https://github.com/snello-lang/snello#install) 0.1.0-rc.0 or later, and on Linux glibc 2.36 or later, which is Debian 12 or Ubuntu 24.04:
+With [Snello](https://github.com/snello-lang/snello#install) 0.1.0-rc.0 or later, on the same systems:
 
 ```sh
 git clone https://github.com/Tochemey/larder

@@ -64,12 +64,19 @@
         if (-not $line -or ($line -split '\s+')[0] -ne $got) { Fail "$archive does not match the release's SHA256SUMS" }
 
         Expand-Archive (Join-Path $work $archive) -DestinationPath $work -Force
+        $new = Join-Path $work "$name\larder.exe"
+        $version = & $new --version
+        if ($LASTEXITCODE -ne 0 -or -not $version) { Fail "$name does not start on this machine: it needs Windows 10 or later" }
+
+        # A program that runs may be renamed, not written over or removed:
+        # the one installed before is renamed aside, under a name of its
+        # own, and removed now or, while it runs, by a later install.
         New-Item -ItemType Directory -Path $directory -Force | Out-Null
         $binary = Join-Path $directory 'larder.exe'
-        if (Test-Path $binary) { Move-Item $binary "$binary.old" -Force } # a program that runs may be renamed, not written over
-        Copy-Item (Join-Path $work "$name\larder.exe") $binary
-        Remove-Item "$binary.old" -Force -ErrorAction SilentlyContinue
-        Say "installed $(& $binary --version) into $directory"
+        if (Test-Path $binary) { Move-Item $binary "$binary.$([IO.Path]::GetRandomFileName()).old" }
+        Copy-Item $new $binary
+        Remove-Item "$binary.*.old" -Force -ErrorAction SilentlyContinue
+        Say "installed $version into $directory"
     } finally {
         Remove-Item $work -Recurse -Force -ErrorAction SilentlyContinue
     }

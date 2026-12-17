@@ -38,7 +38,7 @@ make fmt      # lay out every Snello file with snello fmt
 
 ## Releases
 
-A release is a tag that a maintainer pushes. First, in a pull request, the version in `cmd/larder/info.snello` is raised. Once it is merged, the tag `vX.Y.Z` on `main` starts the [release workflow](.github/workflows/release.yml), which builds the server on each platform with `release/build.sh`, checks that each answers a client with `release/smoke.sh`, writes the release notes with `release/notes.sh`, and publishes. The notes are the version's section of `CHANGELOG.md`, `## vX.Y.Z`, when there is one, and otherwise the commits since the last tag, so a commit's subject is written for whoever reads them. A version with a hyphen, `0.1.0-rc.0`, is published as a pre-release. Started by hand from the Actions tab, it does all of that, shows the notes in the run's summary, and publishes nothing.
+A release is a tag that a maintainer pushes. First, in a pull request, the version in `cmd/larder/info.snello` is raised. Once it is merged, the tag `vX.Y.Z` on `main` starts the [release workflow](.github/workflows/release.yml), which builds the server on each platform with `release/build.sh`, checks that each answers a client with `release/smoke.sh`, writes the release notes with `release/notes.sh`, publishes, and installs what it published with the two install scripts. The notes are the version's section of `CHANGELOG.md`, `## vX.Y.Z`, when there is one, and otherwise the commits since the last tag, so a commit's subject is written for whoever reads them. A version with a hyphen, `0.1.0-rc.0`, is published as a pre-release. Started by hand from the Actions tab, it does all of that, shows the notes in the run's summary, and publishes nothing.
 
 ## Commits and pull requests
 

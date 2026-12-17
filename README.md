@@ -67,7 +67,7 @@ On one core, Valkey's `GET` is ahead. [Benchmarks](docs/benchmarks.md) has every
 
 ## Build from source
 
-With [Snello](https://github.com/snello-lang/snello#install) 0.1.0-rc.0 or later:
+With [Snello](https://github.com/snello-lang/snello#install) 0.1.0-rc.0 or later, and on Linux glibc 2.36 or later, which is Debian 12 or Ubuntu 24.04:
 
 ```sh
 git clone https://github.com/Tochemey/larder

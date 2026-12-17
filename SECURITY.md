@@ -15,4 +15,4 @@ These are not vulnerabilities: Larder has no password and no TLS, so anyone who 
 
 ## Versions that get fixes
 
-Larder has no release yet. Once it has, its latest release gets fixes.
+The latest release gets fixes.

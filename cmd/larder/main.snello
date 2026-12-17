@@ -12,6 +12,7 @@ package main
 
 import (
 	"cli"
+	"fmt"
 	"net"
 	"os"
 	"os/signal"
@@ -58,6 +59,7 @@ struct Options @cli.Help("Larder, a data store that speaks Redis's protocol.") {
 	Idle      time.Duration               @cli.Help("close a connection that sends nothing for this long; 0 never")
 	LogLevel  logLevel?                   @cli.Help("the least a line is written at; info when not given")
 	LogFormat logFormat?                  @cli.Help("the form of a line; text when not given")
+	Version   bool                        @cli.Short('v') @cli.Help("print the version and exit")
 }
 
 // newLogger returns the logger the options ask for, on standard error.
@@ -82,6 +84,11 @@ func main() {
 			mistake.Exit()
 			return
 		},
+	}
+
+	if options.Version {
+		fmt.Println("larder", version)
+		return
 	}
 
 	// construct the logger from the options

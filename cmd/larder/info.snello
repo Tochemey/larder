@@ -13,7 +13,7 @@ import (
 
 // Larder's version, and the version of Redis's protocol and commands it
 // answers as, which client libraries read to choose what they send.
-const version = "0.1.0"
+const version = "0.1.0-rc.0"
 const redisVersion = "7.2.0"
 
 // The line ending of INFO's text.

@@ -117,10 +117,10 @@ func AppendBulkFloat(b mut []byte, f f64) {
 // that read back as the f32.
 func appendBulkNumber(b mut []byte, f f64, single bool) {
 	start := len(b)
-	appendNumber(mut b, f, single)
+	appendFloat(mut b, f, single)
 
 	length := len(b) - start
-	text := [maxDoubleText]byte{}
+	text := [maxFloatText]byte{}
 
 	for i := 0; i < length; i++ {
 		text[i] = b[start+i]

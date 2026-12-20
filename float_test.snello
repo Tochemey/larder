@@ -13,7 +13,7 @@ import (
 // digits, as an integer when it is whole and not too large, and in its
 // fewest digits otherwise, with an exponent only when it is very large
 // or very small.
-func TestAppendDouble() {
+func TestAppendFloat() {
 	cases := [](f64, string){
 		(1.5, "1.5"),
 		(-2.5, "-2.5"),
@@ -39,7 +39,7 @@ func TestAppendDouble() {
 	for _, wanted := range cases {
 		value, text := wanted
 		got := []byte{}
-		appendDouble(mut got, value)
+		appendFloat(mut got, value, false)
 		expect.EqualText(got.Text(), ref text)
 	}
 }
@@ -76,11 +76,11 @@ func TestAppendSingle() {
 	for _, wanted := range cases {
 		value, text := wanted
 		got := []byte{}
-		appendNumber(mut got, f64(value), true)
+		appendFloat(mut got, f64(value), true)
 		expect.EqualText(got.Text(), ref text)
 	}
 
 	infinite := []byte{}
-	appendNumber(mut infinite, f64(math.Inf(1)), true)
+	appendFloat(mut infinite, f64(math.Inf(1)), true)
 	expect.EqualText(infinite.Text(), "inf")
 }

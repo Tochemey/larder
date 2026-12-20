@@ -321,7 +321,7 @@ func acceptLoop<H: Handler<C>, C>(l listener, handler sync.Arc<H>, shared sync.A
 func serveConn<H: Handler<C>, C>(socket net.Conn, shared sync.Arc<H>, idle time.Duration, done sync.WaitGroup) {
 	defer done.Done()
 	handler := shared.Get()
-	conn := Conn<C>{out: []byte{}, stream: Whole(socket), pubsub: None, owed: []sync.Arc<outbox>{}, context: None, closing: false, detaching: false, skipping: false, readBuffer: 0, deadlined: false}
+	conn := Conn<C>{out: []byte{}, stream: Whole(socket), pubsub: None, owed: []sync.Arc<outputBuffer>{}, context: None, closing: false, detaching: false, skipping: false, readBuffer: 0, deadlined: false}
 	accepted := handler.Accept(mut conn)
 	conn.flushSubscribers()
 	conn.flushOwn() // a subscription the handler made as it accepted
@@ -342,7 +342,7 @@ func serveConn<H: Handler<C>, C>(socket net.Conn, shared sync.Arc<H>, idle time.
 		return
 	}
 
-	conn.flushOwn() // what it put in its outbox before the handler took it is written
+	conn.flushOwn() // what it put in its output buffer before the handler took it is written
 
 	handler.Closed(mut conn, Some(failureOf(Detached, detachedText)))
 	conn.flushSubscribers()

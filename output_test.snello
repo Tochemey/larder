@@ -24,136 +24,137 @@ const stallingMessage = 16 * 1024 * 1024
 const drainBuffer = 64 * 1024
 
 // How long the stalled tests give a write, and a longer wait for the
-// tests that look at an outbox while a write waits.
+// tests that look at an output buffer while a write waits.
 const shortWait = 50 * time.Millisecond
 const stallWait = 500 * time.Millisecond
 
-// The first push into an outbox written, or new, is to flush it, and
-// so is each that takes it past another flushEvery bytes; a flush
+// The first push into an output buffer written, or new, is to flush it,
+// and so is each that takes it past another flushEvery bytes; a flush
 // writes what was pushed in the order it came.
-func TestOutboxPush() {
-	box, client := testOutbox(stalledWrite)
+func TestOutputBufferPush() {
+	output, client := testOutputBuffer(stalledWrite)
 
-	expect.True(box.Get().push("one".Bytes()) == PendingToFlush)
-	expect.True(box.Get().push("two".Bytes()) == Pending)
-	box.Get().flush()
+	expect.True(output.Get().push("one".Bytes()) == PendingToFlush)
+	expect.True(output.Get().push("two".Bytes()) == Pending)
+	output.Get().flush()
 	expect.EqualText(ref readText(mut client, len("onetwo")), "onetwo")
 
-	expect.True(box.Get().push("three".Bytes()) == PendingToFlush)
-	box.Get().flush()
+	expect.True(output.Get().push("three".Bytes()) == PendingToFlush)
+	output.Get().flush()
 	expect.EqualText(ref readText(mut client, len("three")), "three")
 
 	most := make([]byte, flushEvery-1)
-	expect.True(box.Get().push(ref most) == PendingToFlush)
-	expect.True(box.Get().push("x".Bytes()) == PendingToFlush) // past flushEvery: another task is to flush too
-	expect.True(box.Get().push("y".Bytes()) == Pending)
+	expect.True(output.Get().push(ref most) == PendingToFlush)
+	expect.True(output.Get().push("x".Bytes()) == PendingToFlush) // past flushEvery: another task is to flush too
+	expect.True(output.Get().push("y".Bytes()) == Pending)
 }
 
-// A connection's replies are written after what its outbox holds, and
-// its buffer of replies is left empty.
-func TestOutboxSend() {
-	box, client := testOutbox(stalledWrite)
-	_ = box.Get().push("held".Bytes())
+// A connection's replies are written after what its output buffer
+// holds, and its buffer of replies is left empty.
+func TestOutputBufferSend() {
+	output, client := testOutputBuffer(stalledWrite)
+	_ = output.Get().push("held".Bytes())
 
 	out := "reply".Bytes().Clone()
-	_ = expect.IsOk(box.Get().send(mut out))
+	_ = expect.IsOk(output.Get().send(mut out))
 	expect.Len(ref out, 0)
 	expect.EqualText(ref readText(mut client, len("heldreply")), "heldreply")
 }
 
-// An outbox finished to send writes what it holds and ends the sending,
-// and then takes nothing.
-func TestOutboxFinish() {
-	box, client := testOutbox(stalledWrite)
-	_ = box.Get().push("last".Bytes())
-	box.Get().finish(true)
+// An output buffer finished to send writes what it holds and ends the
+// sending, and then takes nothing.
+func TestOutputBufferFinish() {
+	output, client := testOutputBuffer(stalledWrite)
+	_ = output.Get().push("last".Bytes())
+	output.Get().finish(true)
 
 	expect.EqualText(ref readText(mut client, len("last")), "last")
 	expect.Equal(ref drained(mut client), ref 0)
-	expect.False(box.Get().open())
-	expect.True(box.Get().push("late".Bytes()) == Refused)
+	expect.False(output.Get().open())
+	expect.True(output.Get().push("late".Bytes()) == Refused)
 
 	out := "reply".Bytes().Clone()
-	_ = expect.IsErr(box.Get().send(mut out))
+	_ = expect.IsErr(output.Get().send(mut out))
 	expect.Len(ref out, 0)
 }
 
-// An outbox finished without sending lets what it holds go and ends the
-// sending at once.
-func TestOutboxLetGo() {
-	box, client := testOutbox(stalledWrite)
-	_ = box.Get().push("unsent".Bytes())
-	box.Get().finish(false)
+// An output buffer finished without sending lets what it holds go and
+// ends the sending at once.
+func TestOutputBufferLetGo() {
+	output, client := testOutputBuffer(stalledWrite)
+	_ = output.Get().push("unsent".Bytes())
+	output.Get().finish(false)
 
 	expect.Equal(ref drained(mut client), ref 0)
-	expect.False(box.Get().open())
+	expect.False(output.Get().open())
 }
 
-// An outbox that reaches the hard limit of what is published to it,
-// unwritten, is dropped by the push that takes it there, whose flush
-// ends the sending: the client reads an end. The connection's own
+// An output buffer that reaches the hard limit of what is published to
+// it, unwritten, is dropped by the push that takes it there, whose
+// flush ends the sending: the client reads an end. The connection's own
 // replies are not counted.
-func TestOutboxHardLimit() {
-	box, client := testOutbox(stalledWrite)
+func TestOutputBufferHardLimit() {
+	output, client := testOutputBuffer(stalledWrite)
 	message := make([]byte, largeMessage)
 
-	for i := 0; i < outboxHardLimit/largeMessage-1; i++ {
-		expect.True(box.Get().push(ref message) != Refused)
+	for i := 0; i < outputHardLimit/largeMessage-1; i++ {
+		expect.True(output.Get().push(ref message) != Refused)
 	}
 
-	expect.True(box.Get().push(ref message) == Dropped)
-	expect.False(box.Get().open())
-	expect.True(box.Get().push(ref message) == Refused)
-	box.Get().flush()
+	expect.True(output.Get().push(ref message) == Dropped)
+	expect.False(output.Get().open())
+	expect.True(output.Get().push(ref message) == Refused)
+	output.Get().flush()
 	expect.Equal(ref drained(mut client), ref 0)
 
-	own, _ := testOutbox(stalledWrite)
+	own, _ := testOutputBuffer(stalledWrite)
 
-	for i := 0; i < outboxHardLimit/largeMessage+1; i++ {
+	for i := 0; i < outputHardLimit/largeMessage+1; i++ {
 		expect.True(own.Get().pushOwn(ref message) != Dropped)
 	}
 
 	expect.True(own.Get().open())
 }
 
-// A push and a look at an outbox never wait on its socket: while a
-// flush waits on a client that reads nothing, both return at once.
-func TestOutboxPushNeverWaits() {
-	box, client := testOutbox(stallWait)
+// A push and a look at an output buffer never wait on its socket: while
+// a flush waits on a client that reads nothing, both return at once.
+func TestOutputBufferPushNeverWaits() {
+	output, client := testOutputBuffer(stallWait)
 	message := make([]byte, stallingMessage)
-	_ = box.Get().push(ref message)
+	_ = output.Get().push(ref message)
 
 	done := sync.NewWaitGroup()
 	_ = done.Add(1)
-	spawn flushOutbox(box.Clone(), done.Clone())
+	spawn flushOutputBuffer(output.Clone(), done.Clone())
 	time.Sleep(settleTime) // the flush is in its write
 
 	start := time.Now()
-	expect.True(box.Get().push("late".Bytes()) == PendingToFlush)
-	expect.True(box.Get().open())
+	expect.True(output.Get().push("late".Bytes()) == PendingToFlush)
+	expect.True(output.Get().open())
 	expect.True(time.Since(start) < shortWait)
 
-	done.Wait() // the flush gives up after stallWait and drops the outbox
-	expect.False(box.Get().open())
+	done.Wait() // the flush gives up after stallWait and drops the output buffer
+	expect.False(output.Get().open())
 	expect.True(drained(mut client) < stallingMessage)
 }
 
-// flushOutbox flushes an outbox and says when it is done.
-func flushOutbox(box sync.Arc<outbox>, done sync.WaitGroup) {
+// flushOutputBuffer flushes an output buffer and says when it is done.
+func flushOutputBuffer(output sync.Arc<outputBuffer>, done sync.WaitGroup) {
 	defer done.Done()
-	box.Get().flush()
+	output.Get().flush()
 }
 
-// A write the client has not taken within the outbox's wait drops the
-// outbox, and the client reads what the socket held and an end.
-func TestOutboxStalledWrite() {
-	box, client := testOutbox(shortWait)
+// A write the client has not taken within the output buffer's wait
+// drops the output buffer, and the client reads what the socket held
+// and an end.
+func TestOutputBufferStalledWrite() {
+	output, client := testOutputBuffer(shortWait)
 	message := make([]byte, stallingMessage)
 
-	_ = box.Get().push(ref message)
-	box.Get().flush()
+	_ = output.Get().push(ref message)
+	output.Get().flush()
 
-	expect.False(box.Get().open())
+	expect.False(output.Get().open())
 	expect.True(drained(mut client) < stallingMessage)
 }
 
@@ -161,7 +162,7 @@ func TestOutboxStalledWrite() {
 // nothing of a write for the PubSub's wait: PUBLISH counts it no more,
 // and the next command it sends ends its connection, though the client
 // reads nothing.
-func TestOutboxDropsSlowSubscriber() {
+func TestOutputBufferDropsSlowSubscriber() {
 	server, pubsub, ended := startBroker()
 	pubsub.SetWriteWait(shortWait)
 	subscriber := dialServer(ref server)
@@ -189,13 +190,13 @@ func TestOutboxDropsSlowSubscriber() {
 	send(mut publisher, "PUBLISH big again\r\n")
 	expect.EqualSlice(ref readReplies(mut publisher, 1), ref []string{":0\r\n"})
 
-	expect.True(drained(mut subscriber) < outboxHardLimit/2)
+	expect.True(drained(mut subscriber) < outputHardLimit/2)
 	_ = expect.IsOk(server.Close())
 }
 
 // A subscriber that reads what it is sent is never dropped, however
 // many bytes it is sent.
-func TestOutboxKeepsReadingSubscriber() {
+func TestOutputBufferKeepsReadingSubscriber() {
 	server, pubsub, _ := startBroker()
 	subscriber := dialServer(ref server)
 
@@ -271,15 +272,15 @@ func readCount(client mut net.Conn, count int) int {
 	return total
 }
 
-// testOutbox returns an outbox writing to one end of a connection over
-// the loopback, each write given wait, and the other end, which reads
-// what it writes.
-func testOutbox(wait time.Duration) (sync.Arc<outbox>, net.Conn) {
+// testOutputBuffer returns an output buffer writing to one end of a
+// connection over the loopback, each write given wait, and the other
+// end, which reads what it writes.
+func testOutputBuffer(wait time.Duration) (sync.Arc<outputBuffer>, net.Conn) {
 	l := expect.IsOk(net.Listen(testHost, 0))
 	client := expect.IsOk(net.Dial(testHost, l.Port()))
 	_ = expect.IsOk(client.SetDeadline(time.Now().Add(replyWait)))
 	accepted := expect.IsOk(l.Accept())
 	_, writer := accepted.Split()
 
-	return (newOutbox(writer, wait), client)
+	return (newOutputBuffer(writer, wait), client)
 }

@@ -25,6 +25,20 @@ func (t ref table) find(key ref []byte, hash u64) int? {
 	return t.keys.find(key, hash, ref t.blocks)
 }
 
+// prefetchBucket asks the processor to start loading where a key of
+// hash is looked for first: its group's control bytes and handles.
+func (t ref table) prefetchBucket(hash u64) {
+	t.keys.prefetch(hash)
+}
+
+// prefetchEntry asks the processor to start loading the block a lookup
+// of a key of hash compares first, read from its group, which
+// prefetchBucket loaded.
+func (t ref table) prefetchEntry(hash u64) {
+	location := t.keys.firstCandidate(hash) ?? return
+	t.blocks.prefetch(location)
+}
+
 // insert puts key, which the table does not hold and whose hash is
 // hash, with value and flags, and returns its place.
 func (t mut table) insert(key ref []byte, hash u64, value ref []byte, flags u8) int {

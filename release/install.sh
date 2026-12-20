@@ -81,7 +81,7 @@ cp "$work/$name/larder" "$directory/larder.new"
 chmod 755 "$directory/larder.new"
 if ! version=$("$directory/larder.new" --version); then # the one installed before stays
     rm -f "$directory/larder.new"
-    fail "$name does not start on this machine: it needs macOS 14.4, or a Linux with glibc 2.35, or later"
+    fail "$name does not start on this machine: it needs macOS 14.4, or a Linux with glibc 2.34, or later"
 fi
 mv -f "$directory/larder.new" "$directory/larder" # a server that runs keeps the binary it started with
 say "installed $version into $directory"

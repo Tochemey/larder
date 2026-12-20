@@ -22,7 +22,7 @@ Windows, in PowerShell:
 irm https://raw.githubusercontent.com/Tochemey/larder/main/release/install.ps1 | iex
 ```
 
-Nothing else is needed: the binary runs without Snello. It is supported on macOS 14.4, Windows 10, Ubuntu 24.04 and Debian 13, or later, and on any other Linux with glibc 2.39 or later. The archives are on the [releases page](https://github.com/Tochemey/larder/releases).
+Nothing else is needed: the binary runs without Snello. It is supported on macOS 14.4, Windows 10, and Linux with kernel 5.4 and glibc 2.34, such as Ubuntu 22.04, Debian 12 and RHEL 9, or later. The archives are on the [releases page](https://github.com/Tochemey/larder/releases).
 
 ## Run
 
@@ -67,7 +67,7 @@ On one core, Valkey's `GET` is ahead. [Benchmarks](docs/benchmarks.md) has every
 
 ## Build from source
 
-With [Snello](https://github.com/snello-lang/snello#install) 0.1.0-rc.0 or later, on the same systems:
+With [Snello](https://github.com/snello-lang/snello#install) 0.1.0-rc.2 or later, on the same systems:
 
 ```sh
 git clone https://github.com/Tochemey/larder
@@ -78,5 +78,5 @@ make build
 ## More
 
 - [Using the library](docs/library.md): a server of your own, or the store without the network.
-- [Design](docs/design.md): how Larder is built, and why.
+- [Design](docs/design.md): how Larder is built, and why; [the store](docs/store.md), with diagrams of its parts.
 - [Contributing](CONTRIBUTING.md), the [code of conduct](CODE_OF_CONDUCT.md), and how to [report a vulnerability](SECURITY.md).

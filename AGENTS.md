@@ -37,6 +37,7 @@ make fmt      # snello fmt over every Snello file
 | `cmd/larder/` | The server: its command line, its table of commands, and each command, a file for each group |
 | `bench/` | The benchmark's own clients, `subscribers` and `publishers`, each a program with its tests |
 | `docs/design.md` | The design |
+| `docs/store.md` | How the store works: its parts, with diagrams, what each command touches, and why |
 | `docs/commands.md` | The commands the server answers, and where it differs from Redis |
 | `docs/library.md` | The two packages, for a program that imports them |
 | `docs/benchmarks.md` | Larder against Valkey, every row with the machine and the commands, the rows Larder loses first |

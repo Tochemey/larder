@@ -9,9 +9,9 @@
 # The server is built on a machine of each platform by release/build.sh,
 # with the Snello release that test.yml names, and has to answer a client
 # there, release/smoke.sh, before anything is published. A Linux binary
-# may need a C library as new as the one it is built with, so both are
-# built on Debian 12, the oldest that Snello's runtime compiles on, and
-# have to answer on Ubuntu 22.04 too. The release holds an archive for
+# may need a C library as new as the one it is built with: both are
+# built on Debian 12, and have to answer on RHEL 9 too, whose glibc,
+# 2.34, is the oldest Snello supports. The release holds an archive for
 # each platform, SHA256SUMS over them, and their build provenance. Its
 # notes are written here too, by release/notes.sh, from the version's
 # section of CHANGELOG.md or else from the commits since the last tag.
@@ -26,7 +26,7 @@ on:
 permissions: {}
 
 env:
-  SNELLO_VERSION: 0.1.0-rc.0
+  SNELLO_VERSION: 0.1.0-rc.2
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -108,10 +108,10 @@ jobs:
           if-no-files-found: error
 
   oldest:
-    name: ${{ matrix.platform }} on Ubuntu 22.04
+    name: ${{ matrix.platform }} on RHEL 9
     needs: build
     runs-on: ${{ matrix.os }}
-    container: ubuntu:22.04
+    container: registry.access.redhat.com/ubi9/ubi
     timeout-minutes: 5
     permissions:
       contents: read

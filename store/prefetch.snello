@@ -1,0 +1,36 @@
+// Copyright (c) 2026 Arsene Gandote
+// Use of this source code is governed by the MIT License
+// that can be found in the LICENSE file.
+
+package store
+
+// PrefetchBucket asks the processor to start loading the place in its
+// shard where key is looked for, for a command on key run soon. It does
+// not wait for the memory, changes nothing, and skips a shard another
+// task holds for writing or waits to, since a hint is not worth a wait.
+//
+// A lookup of a key reads its bucket and then its entry, each a wait
+// for memory when the keys outgrow the caches. A batch of commands asks
+// for every key's bucket, then for every key's entry, then runs the
+// commands, so that the waits of the batch overlap:
+//
+//	for _, key := range batch {
+//		keys.PrefetchBucket(key)
+//	}
+//	for _, key := range batch {
+//		keys.PrefetchEntry(key)
+//	}
+func (s ref Store) PrefetchBucket(key ref []byte) {
+	lock, hash := s.locate(key)
+	guard := lock.TryRead() ?? return
+	guard.Get().table.prefetchBucket(hash)
+}
+
+// PrefetchEntry asks the processor to start loading the entry of key,
+// its flags, key and value, found through the bucket PrefetchBucket
+// asked for. Like PrefetchBucket, it does not wait and changes nothing.
+func (s ref Store) PrefetchEntry(key ref []byte) {
+	lock, hash := s.locate(key)
+	guard := lock.TryRead() ?? return
+	guard.Get().table.prefetchEntry(hash)
+}

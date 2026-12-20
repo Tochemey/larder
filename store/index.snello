@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 	"hash/maphash"
 	"math/bits"
+	"simd"
 )
 
 // The slots of a group, which a probe compares at once, and the control
@@ -59,6 +60,48 @@ struct index {
 // newIndex returns an index of one group, empty.
 func newIndex(seed maphash.Seed) index {
 	return index{control: emptyControls(groupSize), handles: make([]u32, groupSize), count: 0, removed: 0, seed: seed}
+}
+
+// prefetch asks the processor to start loading the group a key of
+// hash is looked for in first: its control bytes and its handles.
+func (x ref index) prefetch(hash u64) {
+	groups := len(x.control) / groupSize
+
+	if groups == 0 {
+		return
+	}
+
+	group := int(hash>>slotShift) & (groups - 1)
+	simd.Prefetch(x.control, group*groupSize)
+	simd.Prefetch(x.handles, group*groupSize)
+}
+
+// firstCandidate returns the handle of the first slot of hash's first
+// group whose control byte is hash's tag, the one a lookup of a key of
+// hash compares first; None when the group has none. A slot matchByte
+// marks is checked, as find checks it, so that the handle is a full
+// slot's.
+func (x ref index) firstCandidate(hash u64) u32? {
+	groups := len(x.control) / groupSize
+
+	if groups == 0 {
+		return None
+	}
+
+	tag := u8(hash >> tagShift)
+	group := int(hash>>slotShift) & (groups - 1)
+	candidates := matchByte(x.group(group), tag)
+
+	for candidates != 0 {
+		place := group*groupSize + bits.TrailingZeros64(candidates)/groupSize
+		candidates &= candidates - 1
+
+		if x.control[place] == tag {
+			return Some(x.handles[place])
+		}
+	}
+
+	return None
 }
 
 // find returns the place of key, whose hash is hash, its handle's keys

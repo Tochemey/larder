@@ -23,7 +23,7 @@ const largestIntegral f64 = 4611686018427387904
 
 // The most bytes a double's text takes: a sign, seventeen digits, a
 // point, and an exponent of a sign and three digits, with room left.
-const maxDoubleText = 32
+const maxFloatText = 32
 
 // The bytes of a double's text besides its signs, which parse.snello
 // names: the point, the exponent's mark, and the least and the greatest
@@ -44,23 +44,18 @@ const fractionExponentPlain = 4
 // The digits of a double and where its point goes: the number is the
 // digits times ten to the power exponent.
 struct decimalDigits {
-	digits   [maxDoubleText]byte
+	digits   [maxFloatText]byte
 	count    int
 	exponent int
 }
 
-// appendDouble writes f at the end of b as Redis writes a double: nan,
+// appendFloat writes f at the end of b as Redis writes a double: nan,
 // inf, -inf, 0 and -0 by name, a whole number up to 2^62 as an integer,
 // and any other number in the fewest digits that read back as it, laid
-// out with an exponent only when it is very large or very small.
-func appendDouble(b mut []byte, f f64) {
-	appendNumber(mut b, f, false)
-}
-
-// appendNumber writes f as appendDouble does; when single is set, f is
-// an f32's value, and its digits are the fewest that read back as the
-// f32.
-func appendNumber(b mut []byte, f f64, single bool) {
+// out with an exponent only when it is very large or very small. When
+// single is set, f is an f32's value, and its digits are the fewest
+// that read back as the f32.
+func appendFloat(b mut []byte, f f64, single bool) {
 	match {
 		f != f => b.Extend(notANumberText.Bytes()),
 		f == math.Inf(1) => b.Extend(infinityText.Bytes()),
@@ -135,7 +130,7 @@ func appendDigits(b mut []byte, f f64, single bool) {
 // sign and point and exponent set aside: "1.5e+06" is 15 times ten to
 // the 5th, "0.0012" is 12 times ten to the -4th.
 func digitsOf(text ref []byte) decimalDigits {
-	result := decimalDigits{digits: [maxDoubleText]byte{}, count: 0, exponent: 0}
+	result := decimalDigits{digits: [maxFloatText]byte{}, count: 0, exponent: 0}
 	afterPoint := 0
 	inFraction := false
 	i := 0

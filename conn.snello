@@ -17,7 +17,7 @@ import (
 const noAddress = ""
 
 // How long a subscriber's read waits before it looks whether its
-// outbox was dropped, ending the connection if so and reading on
+// output buffer was dropped, ending the connection if so and reading on
 // otherwise: a subscriber has no idle time, and a dropped one whose
 // client neither sends nor closes is let go within this time.
 const stalledRead = 60 * time.Second
@@ -26,27 +26,28 @@ const stalledRead = 60 * time.Second
 // written to it, which the server flushes once the batch of commands
 // they answer is run, and the context the handler keeps for it, a C of
 // the handler's choosing. Once it subscribes through a PubSub its
-// socket is split, and its replies go through its outbox, at the end
-// of each batch and before each subscription's answer.
+// socket is split, and its replies go through its output buffer, at the
+// end of each batch and before each subscription's answer.
 //
 //	conn.WriteString("PONG")
 //	conn.SetContext(session{name: "ana"})
 struct Conn<C> impl ReplyWriter {
 	stream     connStream
 	pubsub     subscriptions?
-	owed       []sync.Arc<outbox> // the subscribers' outboxes its PUBLISHes were first to fill, flushed at the end of the batch
+	owed       []sync.Arc<outputBuffer> // the subscribers' output buffers its PUBLISHes were first to fill, flushed at the end of the batch
 	context    C?
 	closing    bool
 	detaching  bool
 	skipping   bool
 	readBuffer int
-	deadlined  bool               // whether the last read set a deadline, which the next read that sets none clears
+	deadlined  bool                     // whether the last read set a deadline, which the next read that sets none clears
 }
 
 // A DetachedConn is a connection its handler took over with Detach: it
-// owns the socket, or its read half and its outbox when it subscribed,
-// what was read and not yet run, and the context, and reads and answers
-// commands as its handler chooses, flushing when it chooses.
+// owns the socket, or its read half and its output buffer when it
+// subscribed, what was read and not yet run, and the context, and reads
+// and answers commands as its handler chooses, flushing when it
+// chooses.
 struct DetachedConn<C> impl ReplyWriter {
 	stream    connStream
 	pubsub    subscriptions?
@@ -56,7 +57,8 @@ struct DetachedConn<C> impl ReplyWriter {
 }
 
 // A connection's socket: whole, or its read half once a subscription
-// split it, the write half its outbox's; Taken only while it is split.
+// split it, the write half its output buffer's; Taken only while it is
+// split.
 enum connStream {
 	Whole(net.Conn)
 	Split(net.ConnReader)
@@ -68,14 +70,14 @@ enum connStream {
 // nothing for that long ends its connection. armed says whether the
 // socket has a deadline an earlier read set, which a read that sets
 // none clears, and says so again once the reader is done. A
-// subscriber's has no idle time and watches its outbox: its read waits
-// stalledRead at a time, and goes on waiting while the outbox is not
-// dropped.
+// subscriber's has no idle time and watches its output buffer: its read
+// waits stalledRead at a time, and goes on waiting while the output
+// buffer is not dropped.
 struct streamReader impl io.Reader {
 	stream mut connStream
 	idle   time.Duration
 	armed  bool
-	watch  ref sync.Arc<outbox>?
+	watch  ref sync.Arc<outputBuffer>?
 }
 
 // A bufferWriter writes into a buffer of replies.
@@ -147,8 +149,8 @@ func (c ref Conn<C>) Subscribed() bool {
 // WriteSubscribedOnly writes what Redis answers a command a connection
 // in the subscribed context may not run, name the command's name as
 // Redis writes it, in lower case: "ERR Can't execute 'get': only
-// (P|S)SUBSCRIBE / (P|S)UNSUBSCRIBE / PING / QUIT / RESET are allowed in
-// this context".
+// (P|S)SUBSCRIBE / (P|S)UNSUBSCRIBE / PING / QUIT / RESET are allowed
+// in this context".
 func (c mut Conn<C>) WriteSubscribedOnly(name ref string) {
 	message := []byte{}
 	message.Extend(subscribedOnlyStart.Bytes())
@@ -160,15 +162,15 @@ func (c mut Conn<C>) WriteSubscribedOnly(name ref string) {
 // WriteBulkFrom writes a bulk string of n bytes read from r, flushing
 // the replies before it and copying the bytes to the client as they are
 // read, as Writer's WriteBulkFrom does; once a subscription split the
-// socket, the bytes go into the outbox with the replies.
+// socket, the bytes go into the output buffer with the replies.
 func (c mut Conn<C>) WriteBulkFrom<R: io.Reader>(n i64, r mut R) Result<(), io.Error> {
 	c.flushSubscribers() // before a write that may wait on this client
 	return bulkFrom(mut c.stream, mut c.out, n, mut r)
 }
 
-// endSubscriptions takes a connection whose socket a subscription
-// split out of every name it has, then ends its outbox, writing what it
-// holds when send is true and letting it go otherwise; a connection
+// endSubscriptions takes a connection whose socket a subscription split
+// out of every name it has, then ends its output buffer, writing what
+// it holds when send is true and letting it go otherwise; a connection
 // whose socket is whole has none.
 func (c mut Conn<C>) endSubscriptions(send bool) {
 	match c.pubsub {
@@ -177,8 +179,8 @@ func (c mut Conn<C>) endSubscriptions(send bool) {
 	}
 }
 
-// flushOwn writes the outbox of a subscriber's connection for what its
-// own pushes put in it, as the end of a batch does.
+// flushOwn writes the output buffer of a subscriber's connection for
+// what its own pushes put in it, as the end of a batch does.
 func (c mut Conn<C>) flushOwn() {
 	match c.pubsub {
 		Some(active) => active.flush(),
@@ -186,9 +188,9 @@ func (c mut Conn<C>) flushOwn() {
 	}
 }
 
-// flushSubscribers writes the outboxes the connection's PUBLISHes were
-// first to fill: at the end of its batch, before anything that may wait
-// on its own client, and after each call of its handler outside a
+// flushSubscribers writes the output buffers the connection's PUBLISHes
+// were first to fill: at the end of its batch, before anything that may
+// wait on its own client, and after each call of its handler outside a
 // batch. A subscriber that has not taken the write within its PubSub's
 // wait is dropped, so the connection waits that long at most on each.
 func (c mut Conn<C>) flushSubscribers() {
@@ -234,13 +236,13 @@ func (d mut DetachedConn<C>) ReadCommand() Result<Command, Failure> {
 }
 
 // Flush writes the replies written since the last flush, through the
-// outbox once a subscription split the socket.
+// output buffer once a subscription split the socket.
 func (d mut DetachedConn<C>) Flush() Result<(), io.Error> {
 	return sendReplies(mut d.stream, mut d.pubsub, mut d.out)
 }
 
-// WriteBulkFrom writes a bulk string of n bytes read from r, as Writer's
-// WriteBulkFrom does.
+// WriteBulkFrom writes a bulk string of n bytes read from r, as
+// Writer's WriteBulkFrom does.
 func (d mut DetachedConn<C>) WriteBulkFrom<R: io.Reader>(n i64, r mut R) Result<(), io.Error> {
 	return bulkFrom(mut d.stream, mut d.out, n, mut r)
 }
@@ -275,7 +277,7 @@ func (r mut streamReader) Read(buffer mut []byte) Result<int, io.Error> {
 			Ok(n) => return Ok(n),
 			Err(failure) => {
 				if failure.Kind() == io.TimedOut && !task.Cancelled() && r.watched() {
-					continue // a subscriber whose outbox is not dropped, in a scope not cancelled: it waits on
+					continue // a subscriber whose output buffer is not dropped, in a scope not cancelled: it waits on
 				}
 
 				return Err(failure)
@@ -330,11 +332,11 @@ func (r mut streamReader) deadline(wait time.Duration) time.Time? {
 	}
 }
 
-// watched reports whether the reader watches a subscriber's outbox that
-// was not dropped.
+// watched reports whether the reader watches a subscriber's output
+// buffer that was not dropped.
 func (r ref streamReader) watched() bool {
 	return match r.watch {
-		Some(box) => box.Get().open(),
+		Some(output) => output.Get().open(),
 		None => false,
 	}
 }
@@ -346,14 +348,14 @@ func (w mut bufferWriter) Write(bytes ref []byte) Result<int, io.Error> {
 }
 
 // sendReplies sends the replies out holds: to the socket in one write
-// when it is whole, or through the outbox once a subscription split it,
-// after what the outbox holds; a dropped outbox takes nothing and
-// fails.
+// when it is whole, or through the output buffer once a subscription
+// split it, after what the output buffer holds; a dropped output buffer
+// takes nothing and fails.
 func sendReplies(stream mut connStream, pubsub mut (subscriptions?), out mut []byte) Result<(), io.Error> {
 	match pubsub {
 		Some(active) => {
 			active.owes = false
-			return active.box.Get().send(out)
+			return active.output.Get().send(out)
 		},
 		None => {},
 	}
@@ -366,7 +368,8 @@ func sendReplies(stream mut connStream, pubsub mut (subscriptions?), out mut []b
 
 // bulkFrom writes a bulk string of n bytes read from r: straight to the
 // socket after the replies before it when the socket is whole, or into
-// out once it is split, so that it goes into the outbox with them.
+// out once it is split, so that it goes into the output buffer with
+// them.
 func bulkFrom<R: io.Reader>(stream mut connStream, out mut []byte, n i64, r mut R) Result<(), io.Error> {
 	match stream {
 		Whole(socket) => return writeBulkFrom(socket, out, n, r),
@@ -395,15 +398,15 @@ func subscribedOf(pubsub ref (subscriptions?)) bool {
 	}
 }
 
-// watchOf lends the outbox a subscriber's read watches, while the
-// connection is in the subscribed context.
-func watchOf(pubsub ref (subscriptions?), subscribed bool) ref sync.Arc<outbox>? {
+// watchOf lends the output buffer a subscriber's read watches, while
+// the connection is in the subscribed context.
+func watchOf(pubsub ref (subscriptions?), subscribed bool) ref sync.Arc<outputBuffer>? {
 	if !subscribed {
 		return None
 	}
 
 	return match pubsub {
-		Some(active) => Some(ref active.box),
+		Some(active) => Some(ref active.output),
 		None => None,
 	}
 }

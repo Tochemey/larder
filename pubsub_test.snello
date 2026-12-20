@@ -321,23 +321,23 @@ func TestPubSubNotIdle() {
 	_ = expect.IsOk(server.Close())
 }
 
-// A subscriber whose outbox was dropped is not counted, nor its channel
-// listed, though the registry still holds it until a publish prunes
-// it.
+// A subscriber whose output buffer was dropped is not counted, nor its
+// channel listed, though the registry still holds it until a publish
+// prunes it.
 func TestRegistryCountsLive() {
 	registry := newChannelRegistry()
-	live, _ := testOutbox(stalledWrite)
-	dropped, _ := testOutbox(stalledWrite)
+	live, _ := testOutputBuffer(stalledWrite)
+	dropped, _ := testOutputBuffer(stalledWrite)
 	dropped.Get().finish(false)
 
 	{
 		shard := registry.shardOf("a".Bytes()).Write()
-		shard.Get().Insert("a".Clone(), []subscriber{subscriber{connection: 1, box: live.Clone()}, subscriber{connection: 2, box: dropped.Clone()}})
+		shard.Get().Insert("a".Clone(), []subscriber{subscriber{connection: 1, output: live.Clone()}, subscriber{connection: 2, output: dropped.Clone()}})
 	}
 
 	{
 		shard := registry.shardOf("b".Bytes()).Write()
-		shard.Get().Insert("b".Clone(), []subscriber{subscriber{connection: 2, box: dropped.Clone()}})
+		shard.Get().Insert("b".Clone(), []subscriber{subscriber{connection: 2, output: dropped.Clone()}})
 	}
 
 	expect.Equal(ref registry.subscriberCount("a".Bytes()), ref 1)
@@ -363,8 +363,9 @@ func TestPubSubSilentPublisher() {
 	_ = expect.IsOk(server.Close())
 }
 
-// The subscribers a batch published to are flushed before a WriteBulkFrom that
-// waits on a client that never reads, as before the batch's flush.
+// The subscribers a batch published to are flushed before a
+// WriteBulkFrom that waits on a client that never reads, as before the
+// batch's flush.
 func TestPubSubSilentPublisherStreams() {
 	server, _, _ := startBroker()
 	subscriber := dialServer(ref server)
@@ -379,7 +380,8 @@ func TestPubSubSilentPublisherStreams() {
 }
 
 // What a handler publishes as its connection ends reaches the
-// subscriber: the outboxes it filled are flushed after it returns.
+// subscriber: the output buffers it filled are flushed after it
+// returns.
 func TestPubSubPublishOnClose() {
 	server, _, _ := startBroker()
 	subscriber := dialServer(ref server)
@@ -410,12 +412,12 @@ func TestPubSubHalfClose() {
 // A pattern whose subscribers were all dropped is not counted.
 func TestNumPatCountsLive() {
 	pubsub := NewPubSub()
-	dropped, _ := testOutbox(stalledWrite)
+	dropped, _ := testOutputBuffer(stalledWrite)
 	dropped.Get().finish(false)
 
 	{
 		patterns := pubsub.state.Get().patterns.Write()
-		patterns.Get().Push(patternEntry{pattern: "p*".Bytes().Clone(), subscribers: []subscriber{subscriber{connection: 1, box: dropped.Clone()}}})
+		patterns.Get().Push(patternEntry{pattern: "p*".Bytes().Clone(), subscribers: []subscriber{subscriber{connection: 1, output: dropped.Clone()}}})
 	}
 
 	expect.Equal(ref pubsub.NumPat(), ref 0)
@@ -437,10 +439,10 @@ func TestPubSubSubscribeOnAccept() {
 	_ = expect.IsOk(server.Close())
 }
 
-// A subscriber that detaches is still sent what is published to it,
-// and its handler's replies go through its outbox; a PUBLISH that comes
-// with DETACH reaches its subscribers, and so does what the handler
-// publishes as it is told of the detaching.
+// A subscriber that detaches is still sent what is published to it, and
+// its handler's replies go through its output buffer; a PUBLISH that
+// comes with DETACH reaches its subscribers, and so does what the
+// handler publishes as it is told of the detaching.
 func TestPubSubDetach() {
 	server, _, _ := startBroker()
 	watcher := dialServer(ref server)

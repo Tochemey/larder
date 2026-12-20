@@ -48,7 +48,11 @@ const genericReplyKind = "ERR "
 //   - Detached is given a connection the handler detached, and closes
 //     it unless taken;
 //   - AcceptError is told an accept that failed, after which the server
-//     goes on accepting.
+//     goes on accepting;
+//   - Batch is given each batch of commands read from a connection
+//     before ServeRESP is called for the first of them, for a handler to
+//     start loading what they will read, such as their keys; a ServeMux
+//     does not pass it on.
 trait Handler<C>: Send {
 	func (h ref Self) ServeRESP(conn mut Conn<C>, cmd ref Command)
 
@@ -59,6 +63,8 @@ trait Handler<C>: Send {
 	func (h ref Self) Detached(conn DetachedConn<C>) {}
 
 	func (h ref Self) AcceptError(e ref io.Error) {}
+
+	func (h ref Self) Batch(commands ref Commands) {}
 }
 
 // A Server serves a Handler's commands on a network and an address. It
@@ -321,7 +327,7 @@ func acceptLoop<H: Handler<C>, C>(l listener, handler sync.Arc<H>, shared sync.A
 func serveConn<H: Handler<C>, C>(socket net.Conn, shared sync.Arc<H>, idle time.Duration, done sync.WaitGroup) {
 	defer done.Done()
 	handler := shared.Get()
-	conn := Conn<C>{out: []byte{}, stream: Whole(socket), pubsub: None, owed: []sync.Arc<outbox>{}, context: None, closing: false, detaching: false, skipping: false, readBuffer: 0, deadlined: false}
+	conn := Conn<C>{out: []byte{}, stream: Whole(socket), pubsub: None, owed: []sync.Arc<outputBuffer>{}, context: None, closing: false, detaching: false, skipping: false, readBuffer: 0, deadlined: false}
 	accepted := handler.Accept(mut conn)
 	conn.flushSubscribers()
 	conn.flushOwn() // a subscription the handler made as it accepted
@@ -342,7 +348,7 @@ func serveConn<H: Handler<C>, C>(socket net.Conn, shared sync.Arc<H>, idle time.
 		return
 	}
 
-	conn.flushOwn() // what it put in its outbox before the handler took it is written
+	conn.flushOwn() // what it put in its output buffer before the handler took it is written
 
 	handler.Closed(mut conn, Some(failureOf(Detached, detachedText)))
 	conn.flushSubscribers()
@@ -374,6 +380,7 @@ func serveCommands<H: Handler<C>, C>(handler ref H, conn mut Conn<C>, input mut 
 		}
 
 		count := len(input.layout.entries)
+		handler.Batch(ref Commands{input: ref input.buf[input.start:input.filled], layout: ref input.layout})
 
 		for i := 0; i < count; i++ {
 			cmd := Command{input: ref input.buf[input.start:input.filled], layout: ref input.layout, index: i}

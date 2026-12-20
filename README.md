@@ -78,5 +78,5 @@ make build
 ## More
 
 - [Using the library](docs/library.md): a server of your own, or the store without the network.
-- [Design](docs/design.md): how Larder is built, and why.
+- [Design](docs/design.md): how Larder is built, and why; [the store](docs/store.md), with diagrams of its parts.
 - [Contributing](CONTRIBUTING.md), the [code of conduct](CODE_OF_CONDUCT.md), and how to [report a vulnerability](SECURITY.md).

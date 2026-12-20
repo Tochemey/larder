@@ -27,7 +27,12 @@ struct shard {
 
 // newShard returns a shard with no keys, its table keyed by seed.
 func newShard(seed maphash.Seed) shard {
-	return shard{table: newTable(seed), deadlines: map[string]i64{}, sets: map[string]*SortedSet{}, cursor: 0, past: []string{}}
+	return shard{
+		table: newTable(seed),
+		deadlines: map[string]i64{},
+		sets: map[string]*SortedSet{},
+		cursor: 0, past: []string{},
+	}
 }
 
 // live returns the place of key, whose hash is hash, or None when the

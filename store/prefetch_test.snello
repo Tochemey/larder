@@ -1,0 +1,50 @@
+// Copyright (c) 2026 Arsene Gandote
+// Use of this source code is governed by the MIT License
+// that can be found in the LICENSE file.
+
+package store
+
+import "expect"
+
+// Asking for a key's bucket and entry changes nothing the store holds:
+// a key held, a key not held, an empty key and an empty store.
+func TestPrefetch() {
+	keys := New(4)
+	_ = expect.IsOk(keys.Set("name".Bytes(), "ana".Bytes(), SetOptions{}))
+
+	for _, key := range []string{"name", "missing", ""} {
+		keys.PrefetchBucket(key.Bytes())
+		keys.PrefetchEntry(key.Bytes())
+	}
+
+	expect.Equal(keys.Size(), 1)
+	expect.EqualText(textOf(ref keys, "name"), "ana")
+
+	empty := New(4)
+	empty.PrefetchBucket("name".Bytes())
+	empty.PrefetchEntry("name".Bytes())
+	expect.Equal(empty.Size(), 0)
+}
+
+// A prefetch never waits for a shard another task holds for writing: it
+// skips it, and returns while the shard is still held.
+func TestPrefetchSkipsHeldShard() {
+	keys := New(1)
+	_ = expect.IsOk(keys.Set("name".Bytes(), "ana".Bytes(), SetOptions{}))
+	lock, _ := keys.locate("name".Bytes())
+	held := lock.Write()
+
+	keys.PrefetchBucket("name".Bytes())
+	keys.PrefetchEntry("name".Bytes())
+	expect.Equal(held.Get().table.keys.count, 1)
+}
+
+// textOf returns the value of key as text, or "" when it holds none.
+func textOf(keys ref Store, key ref string) string {
+	text := ""
+	_ = keys.Get(key.Bytes(), func(value ref []byte) {
+		text = value.Text().Clone()
+	})
+
+	return text
+}

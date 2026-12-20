@@ -81,20 +81,11 @@ func (s ref server) AcceptError(failure ref io.Error) {
 // of arguments is checked; a command the server does not have is
 // answered as Redis answers it.
 func (s ref server) ServeRESP(conn mut larder.Conn<client>, cmd ref larder.Command) {
-	name := cmd.Name()
-
-	if len(name) > maxCommandName {
+	lowered := [maxCommandName]byte{}
+	key := lowerName(cmd.Name(), mut lowered) ?? {
 		conn.WriteUnknownCommand(cmd)
 		return
 	}
-
-	lowered := [maxCommandName]byte{}
-
-	for i, b := range name {
-		lowered[i] = lowerASCII(b)
-	}
-
-	key := lowered[0:len(name)].Text()
 
 	found := s.commands.Get(key) ?? {
 		conn.WriteUnknownCommand(cmd)
@@ -120,6 +111,67 @@ func (s ref server) ServeRESP(conn mut larder.Conn<client>, cmd ref larder.Comma
 	}
 
 	found.serve(s, mut conn, cmd)
+}
+
+// Batch starts loading the key of every command of a batch that names
+// one before the first of them runs, as store.PrefetchBucket says: every
+// bucket, then every entry, so that the waits for memory overlap. A
+// command with no key, PUBLISH's channel or ECHO's message, loads
+// nothing, and so does a batch of one command, with nothing to overlap.
+func (s ref server) Batch(commands ref larder.Commands) {
+	if commands.Len() < 2 {
+		return
+	}
+
+	last := lastCommand{name: [maxCommandName]byte{}, length: -1, firstKey: 0}
+
+	for cmd := range commands.Iter() {
+		place := s.firstKeyOf(cmd.Name(), mut last)
+
+		if place == 0 {
+			continue
+		}
+
+		key := cmd.Arg(place) ?? continue
+		s.keys.PrefetchBucket(key)
+	}
+
+	for cmd := range commands.Iter() {
+		place := s.firstKeyOf(cmd.Name(), mut last)
+
+		if place == 0 {
+			continue
+		}
+
+		key := cmd.Arg(place) ?? continue
+		s.keys.PrefetchEntry(key)
+	}
+}
+
+// firstKeyOf returns the place among its arguments of the first key of
+// the command name names, as the table gives it, 0 for a command with
+// none or one the server does not have, whose argument 0 is its name
+// and no key. last is the command looked up before: a run of the same
+// name, which a pipeline mostly is, takes its place without a look in
+// the table.
+func (s ref server) firstKeyOf(name ref []byte, last mut lastCommand) int {
+	if last.length == len(name) && last.name[0:len(name)].Text() == name.Text() {
+		return last.firstKey
+	}
+
+	lowered := [maxCommandName]byte{}
+	key := lowerName(name, mut lowered) ?? return 0
+	last.firstKey = match s.commands.Get(key) {
+		Some(found) => found.firstKey,
+		None => 0,
+	}
+
+	for i, b := range name {
+		last.name[i] = b
+	}
+
+	last.length = len(name)
+	return last.firstKey
 }
 
 // levelOf returns the level a connection ended by failure is logged at:
@@ -170,6 +222,15 @@ struct command {
 	serve     func(s ref server, conn mut larder.Conn<client>, cmd ref larder.Command)
 	arity     int
 	container bool                                                                     // it has subcommands, each in the server's table of them
+	firstKey  int                                                                      // the place among its arguments of the first key the store holds for it; 0 for none
+}
+
+// The command a batch looked up last: its name as it was sent and the
+// place of its first key; a length of -1 for none yet.
+struct lastCommand {
+	name     [maxCommandName]byte
+	length   int
+	firstKey int
 }
 
 // arityHolds reports whether count arguments are what arity asks for.
@@ -179,6 +240,21 @@ func arityHolds(arity int, count int) bool {
 	}
 
 	return count == arity
+}
+
+// lowerName writes name in lower case into lowered and lends what it
+// wrote as text; None for a name longer than any command's, which is no
+// command.
+func lowerName(name ref []byte, keep lowered mut [maxCommandName]byte) ref string? {
+	if len(name) > maxCommandName {
+		return None
+	}
+
+	for i, b := range name {
+		lowered[i] = lowerASCII(b)
+	}
+
+	return Some(lowered[0:len(name)].Text())
 }
 
 // lowerASCII returns the lower case of an ASCII letter, and any other
@@ -199,36 +275,36 @@ func commandTable() map[string]command {
 		"quit": command{serve: quit, arity: -1},
 		"select": command{serve: selectDatabase, arity: 2},
 		"client": command{serve: clientCommand, arity: -2, container: true},
-		"get": command{serve: get, arity: 2},
-		"set": command{serve: set, arity: -3},
-		"setnx": command{serve: setIfAbsent, arity: 3},
-		"getdel": command{serve: getDelete, arity: 2},
-		"mget": command{serve: getMany, arity: -2},
-		"mset": command{serve: setMany, arity: -3},
-		"append": command{serve: appendValue, arity: 3},
-		"strlen": command{serve: length, arity: 2},
-		"incr": command{serve: increment, arity: 2},
-		"decr": command{serve: decrement, arity: 2},
-		"incrby": command{serve: incrementBy, arity: 3},
-		"decrby": command{serve: decrementBy, arity: 3},
-		"del": command{serve: delete, arity: -2},
-		"exists": command{serve: exists, arity: -2},
-		"expire": command{serve: expire, arity: -3},
-		"pexpire": command{serve: expireMillis, arity: -3},
-		"ttl": command{serve: remaining, arity: 2},
-		"pttl": command{serve: remainingMillis, arity: 2},
-		"persist": command{serve: persist, arity: 2},
-		"type": command{serve: kindOf, arity: 2},
+		"get": command{serve: get, arity: 2, firstKey: 1},
+		"set": command{serve: set, arity: -3, firstKey: 1},
+		"setnx": command{serve: setIfAbsent, arity: 3, firstKey: 1},
+		"getdel": command{serve: getDelete, arity: 2, firstKey: 1},
+		"mget": command{serve: getMany, arity: -2, firstKey: 1},
+		"mset": command{serve: setMany, arity: -3, firstKey: 1},
+		"append": command{serve: appendValue, arity: 3, firstKey: 1},
+		"strlen": command{serve: length, arity: 2, firstKey: 1},
+		"incr": command{serve: increment, arity: 2, firstKey: 1},
+		"decr": command{serve: decrement, arity: 2, firstKey: 1},
+		"incrby": command{serve: incrementBy, arity: 3, firstKey: 1},
+		"decrby": command{serve: decrementBy, arity: 3, firstKey: 1},
+		"del": command{serve: delete, arity: -2, firstKey: 1},
+		"exists": command{serve: exists, arity: -2, firstKey: 1},
+		"expire": command{serve: expire, arity: -3, firstKey: 1},
+		"pexpire": command{serve: expireMillis, arity: -3, firstKey: 1},
+		"ttl": command{serve: remaining, arity: 2, firstKey: 1},
+		"pttl": command{serve: remainingMillis, arity: 2, firstKey: 1},
+		"persist": command{serve: persist, arity: 2, firstKey: 1},
+		"type": command{serve: kindOf, arity: 2, firstKey: 1},
 		"dbsize": command{serve: size, arity: 1},
 		"flushall": command{serve: flushAll, arity: -1},
 		"flushdb": command{serve: flushAll, arity: -1},
-		"zadd": command{serve: zadd, arity: -4},
-		"zrem": command{serve: zrem, arity: -3},
-		"zincrby": command{serve: zincrby, arity: 4},
-		"zscore": command{serve: zscore, arity: 3},
-		"zrank": command{serve: zrank, arity: -3},
-		"zcard": command{serve: zcard, arity: 2},
-		"zrange": command{serve: zrange, arity: -4},
+		"zadd": command{serve: zadd, arity: -4, firstKey: 1},
+		"zrem": command{serve: zrem, arity: -3, firstKey: 1},
+		"zincrby": command{serve: zincrby, arity: 4, firstKey: 1},
+		"zscore": command{serve: zscore, arity: 3, firstKey: 1},
+		"zrank": command{serve: zrank, arity: -3, firstKey: 1},
+		"zcard": command{serve: zcard, arity: 2, firstKey: 1},
+		"zrange": command{serve: zrange, arity: -4, firstKey: 1},
 		"info": command{serve: info, arity: -1},
 		"config": command{serve: config, arity: -2, container: true},
 		"command": command{serve: commandCommand, arity: -1, container: true},

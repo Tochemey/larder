@@ -1,0 +1,64 @@
+// Copyright (c) 2026 Arsene Gandote
+// Use of this source code is governed by the MIT License
+// that can be found in the LICENSE file.
+
+package store
+
+import (
+	"expect"
+	"hash/maphash"
+)
+
+// The bit that flips a hash's tag and leaves its group: the lowest bit
+// of the tag, the top seven bits of the hash.
+const tagBit u64 = 1 << 57
+
+// The handle a lookup compares first is the handle of the key whose
+// tag and group a hash has, and there is none for a tag no slot of the
+// group holds, or in an index with no slot.
+func TestFirstCandidate() {
+	seed := maphash.MakeSeed()
+	t := newTable(seed)
+	hash := maphash.Bytes(seed, "name".Bytes())
+	place := t.insert("name".Bytes(), hash, "ana".Bytes(), 0)
+
+	expect.Equal(expect.IsSome(t.keys.firstCandidate(hash)), t.keys.handles[place])
+	expect.True(t.keys.firstCandidate(hash ^ tagBit).IsNone())
+
+	empty := index{control: []byte{}, handles: []u32{}, count: 0, removed: 0, seed: seed}
+	expect.True(empty.firstCandidate(hash).IsNone())
+}
+
+// Asking for a group changes nothing the index holds, in an index with
+// keys and in one with no slot.
+func TestIndexPrefetch() {
+	seed := maphash.MakeSeed()
+	t := newTable(seed)
+	hash := maphash.Bytes(seed, "name".Bytes())
+	place := t.insert("name".Bytes(), hash, "ana".Bytes(), 0)
+
+	t.keys.prefetch(hash)
+	t.keys.prefetch(hash ^ tagBit)
+	expect.Equal(expect.IsSome(t.find("name".Bytes(), hash)), place)
+
+	empty := index{control: []byte{}, handles: []u32{}, count: 0, removed: 0, seed: seed}
+	empty.prefetch(hash)
+	expect.Equal(empty.count, 0)
+}
+
+// The handle a lookup compares first is the slot whose control byte is
+// the tag itself: a group whose slot before it holds the tag with its
+// lowest bit flipped, which a word's comparison may mark too, gives the
+// slot of the tag.
+func TestFirstCandidateExact() {
+	seed := maphash.MakeSeed()
+	tag := u8(0x2A)
+	hash := u64(tag) << 57
+	control := emptyControls(groupSize)
+	control[0] = tag ^ 1
+	control[1] = tag
+	handles := []u32{7, 9, 0, 0, 0, 0, 0, 0}
+	x := index{control: control, handles: handles, count: 2, removed: 0, seed: seed}
+
+	expect.Equal(expect.IsSome(x.firstCandidate(hash)), u32(9))
+}

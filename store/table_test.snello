@@ -101,3 +101,22 @@ func checkTable(t ref table, model ref map[string]string) {
 
 	expect.Equal(ref full, ref t.keys.count)
 }
+
+// Asking for where a key is looked for, and for its block, changes
+// nothing the table holds, for a key it holds and one it does not.
+func TestTablePrefetch() {
+	seed := maphash.MakeSeed()
+	t := newTable(seed)
+	hash := maphash.Bytes(seed, "name".Bytes())
+	place := t.insert("name".Bytes(), hash, "ana".Bytes(), 0)
+	missing := maphash.Bytes(seed, "missing".Bytes())
+
+	for _, h := range []u64{hash, missing} {
+		t.prefetchBucket(h)
+		t.prefetchEntry(h)
+	}
+
+	expect.Equal(expect.IsSome(t.find("name".Bytes(), hash)), place)
+	expect.EqualText(t.value(place).Text(), "ana")
+	expect.True(t.find("missing".Bytes(), missing).IsNone())
+}

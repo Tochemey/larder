@@ -42,7 +42,10 @@ func (p ref probe) ServeRESP(conn mut Conn<int>, cmd ref Command) {
 	match {
 		cmd.Is("ping") => conn.WriteString("PONG"),
 		cmd.Is("echo") => conn.WriteBulk(cmd.Arg(1) ?? "".Bytes()),
-		cmd.Is("count") => conn.WriteInt(count),
+		cmd.Is("count") => {
+			p.record("served: count")
+			conn.WriteInt(count)
+		},
 		cmd.Is("quit") => {
 			conn.WriteString("OK")
 			conn.Close()
@@ -60,6 +63,16 @@ func (p ref probe) ServeRESP(conn mut Conn<int>, cmd ref Command) {
 		cmd.Is("detach") => conn.Detach(),
 		_ => conn.WriteError("ERR unknown"),
 	}
+}
+
+func (p ref probe) Batch(commands ref Commands) {
+	line := "batch:"
+
+	for cmd := range commands.Iter() {
+		line += " " + cmd.Name().Text()
+	}
+
+	p.record(ref line)
 }
 
 func (p ref probe) Closed(conn mut Conn<int>, reason Failure?) {
@@ -149,6 +162,24 @@ func TestServePipeline() {
 
 	send(mut client, "COUNT\r\n")
 	expect.EqualSlice(ref readReplies(mut client, 1), ref []string{":2\r\n"})
+	_ = expect.IsOk(server.Close())
+}
+
+// A handler is given each batch read, every command of it, before the
+// first of them is served.
+func TestServeBatch() {
+	server, log := startServer()
+	client := dialServer(ref server)
+
+	send(mut client, "PING\r\n*2\r\n$4\r\nECHO\r\n$2\r\nhi\r\nCOUNT\r\n")
+	expect.EqualSlice(ref readReplies(mut client, 3), ref []string{"+PONG\r\n", "$2\r\nhi\r\n", ":3\r\n"})
+
+	logged := lines(ref log)
+	whole := "batch: PING ECHO COUNT"
+	counted := "served: count"
+	batch := expect.IsSome(logged.Index(ref whole))
+	served := expect.IsSome(logged.Index(ref counted))
+	expect.True(batch < served)
 	_ = expect.IsOk(server.Close())
 }
 

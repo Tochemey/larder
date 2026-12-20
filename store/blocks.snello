@@ -4,6 +4,8 @@
 
 package store
 
+import "simd"
+
 // The size of a chunk, the bits of a location an offset in a chunk
 // takes, and the most chunks a shard has, the bits left below the top
 // one.
@@ -253,6 +255,13 @@ func (a mut blockStore) allocateLarge(flags u8, key ref []byte, value ref []byte
 
 	a.large.Push(block)
 	return u32(len(a.large)-1) | largeBit
+}
+
+// prefetch asks the processor to start loading the start of the block
+// at location: its header and its key.
+func (a ref blockStore) prefetch(location u32) {
+	bytes, at := a.bytesAt(location)
+	simd.Prefetch(bytes, at)
 }
 
 // bytesAt lends the bytes that hold the block at location, and where in

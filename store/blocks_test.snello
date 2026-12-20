@@ -157,3 +157,18 @@ func liveChunks(a ref blockStore) int {
 
 	return count
 }
+
+// Asking for a block changes nothing it holds, a small block's or a
+// large one's.
+func TestBlockPrefetch() {
+	a := newBlockStore()
+	small := a.allocate(0, "key".Bytes(), "value".Bytes())
+	big := make([]byte, largeLimit)
+	large := a.allocate(0, "big".Bytes(), ref big)
+
+	a.prefetch(small)
+	a.prefetch(large)
+	expect.EqualText(a.key(small).Text(), "key")
+	expect.EqualText(a.value(small).Text(), "value")
+	expect.EqualText(a.key(large).Text(), "big")
+}

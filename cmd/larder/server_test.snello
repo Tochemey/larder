@@ -60,6 +60,54 @@ func TestLongName() {
 	t.end()
 }
 
+// Starting to load a batch's keys changes none of them, whether a
+// command names a key, names one the store does not hold, or has no
+// argument at all.
+func TestBatch() {
+	s := newServer(store.New(testShards), log.NewText(os.Stderr()).Level(log.ErrorLevel))
+	_ = expect.IsOk(s.keys.Set("name".Bytes(), "ana".Bytes(), store.SetOptions{}))
+	reader := larder.NewReader(strings.NewReader("PING\r\nGET name\r\nGET missing\r\n"))
+	commands := expect.IsOk(reader.ReadCommands())
+
+	s.Batch(ref commands)
+	expect.Equal(s.keys.Size(), 1)
+	expect.True(expect.IsOk(s.keys.Get("name".Bytes(), func(value ref []byte) {
+		expect.EqualText(value.Text(), "ana")
+	})))
+}
+
+// The place of a command's first key is the table's, found without
+// case: 1 for a command on a key, 0 for one with none, a name the
+// server does not have and one longer than any command's; a run of one
+// name is answered from the command looked up before.
+func TestFirstKeyOf() {
+	s := newServer(store.New(testShards), log.NewText(os.Stderr()).Level(log.ErrorLevel))
+	last := lastCommand{name: [maxCommandName]byte{}, length: -1, firstKey: 0}
+	long := strings.Repeat("x", maxCommandName+1) ?? ""
+
+	expect.Equal(s.firstKeyOf("GET".Bytes(), mut last), 1)
+	expect.Equal(s.firstKeyOf("GET".Bytes(), mut last), 1)
+	expect.Equal(last.length, 3)
+	expect.Equal(s.firstKeyOf("zScore".Bytes(), mut last), 1)
+	expect.Equal(s.firstKeyOf("publish".Bytes(), mut last), 0)
+	expect.Equal(s.firstKeyOf("ECHO".Bytes(), mut last), 0)
+	expect.Equal(s.firstKeyOf("nosuch".Bytes(), mut last), 0)
+	expect.Equal(s.firstKeyOf(long.Bytes(), mut last), 0)
+	expect.Equal(s.firstKeyOf("set".Bytes(), mut last), 1)
+	expect.Equal(s.firstKeyOf("PING".Bytes(), mut last), 0)
+	expect.Equal(s.firstKeyOf("INCR".Bytes(), mut last), 1)
+}
+
+// A name is written in lower case, and one longer than any command's is
+// none.
+func TestLowerName() {
+	lowered := [maxCommandName]byte{}
+	expect.EqualText(expect.IsSome(lowerName("ZaDd".Bytes(), mut lowered)), "zadd")
+
+	long := strings.Repeat("x", maxCommandName+1) ?? ""
+	expect.True(lowerName(long.Bytes(), mut lowered).IsNone())
+}
+
 // arityHolds counts arguments as Redis's table does: exactly a positive
 // arity, at least a negative one's size.
 func TestArityHolds() {

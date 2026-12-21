@@ -183,7 +183,7 @@ Two `PUBLISH`es run at once on two cores may reach a connection subscribed to a 
 
 **Memory and safety.** A frame pushed into an output buffer is a copy of its own, written by the next flush. An output buffer holds no more of what is published to it than 32 MiB, and of its connection's own replies no more than a batch's. The registry and the output buffers hold no borrow of one another, only `Arc`s that point one way, from the registry to the output buffers, so no cycle keeps one alive, and a connection that ends drops its last ones. Every value two tasks reach is behind a `sync` lock, as the compiler requires of a value shared between tasks.
 
-**How it is measured**, against the latest Valkey, 9.1: `PUBLISH` a second to a channel with no subscriber and with 50 subscribers that read, on four cores, the messages delivered a second and the CPU time; and the memory of 10,000 idle subscribers, each on a channel of its own, a subscriber's bytes. `valkey-benchmark` and `memtier_benchmark` do not subscribe, so the subscribers are Larder's own client, `bench/subscribers`, written in Snello with its `net`; `bench/publishers` publishes the same way, for a run on a machine with no Valkey client.
+**How it is measured**, against the latest Valkey: `PUBLISH` a second to a channel with no subscriber and with 50 subscribers that read, on four cores, the messages delivered a second and the CPU time; and the memory of 10,000 idle subscribers, each on a channel of its own, a subscriber's bytes. `valkey-benchmark` and `memtier_benchmark` do not subscribe, so the subscribers are Larder's own client, `bench/subscribers`, written in Snello with its `net`; `bench/publishers` publishes the same way, for a run on a machine with no Valkey client.
 
 ## The store
 
@@ -214,7 +214,7 @@ Every rule holds as everywhere in Snello: no collector, one owner for each value
 
 ## How it is measured
 
-`redis-benchmark -t set,get -n 10000000 -r 1000000 -P 512 -c 512` against Valkey and Larder, on one core and on every core, then `memtier_benchmark` for the latency's tail and the peak memory as the store grows, and `ZADD` and `ZRANGE` for the sorted sets. The machine, the versions and the commands go with every table, and a row Larder loses is published as it is. The results are in [benchmarks.md](benchmarks.md).
+`valkey-benchmark -t set,get -n 30000000 -r 1000000 -P 512 -c 512` against Valkey and Larder, on one core and on every core, then `memtier_benchmark` for the latency's tail and the peak memory as the store grows, and `ZADD` and `ZRANGE` for the sorted sets. The machine, the versions and the commands go with every table, and a row Larder loses is published as it is. The results are in [benchmarks.md](benchmarks.md).
 
 ## The name
 

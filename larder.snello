@@ -49,7 +49,7 @@ const endedText = "the stream ended"
 struct Failure impl Error, Clone {
 	kind    FailureKind
 	message string
-	cause   io.Error?
+	cause   *io.Error?  // behind a pointer: the loop that serves a connection has room for several Failures on its stack
 }
 
 // A FailureKind says what a Failure is about.
@@ -107,7 +107,7 @@ func (e ref Failure) IsProtocol() bool { return e.kind == Protocol }
 // Stream, or None.
 func (e ref Failure) Cause() ref io.Error? {
 	if c := e.cause {
-		return Some(c)
+		return Some(ref *c)
 	}
 
 	return None
@@ -115,9 +115,9 @@ func (e ref Failure) Cause() ref io.Error? {
 
 // Clone returns a copy of the error.
 func (e ref Failure) Clone() Failure {
-	var cause io.Error? = None
+	var cause *io.Error? = None
 	if c := e.cause {
-		cause = Some(c.Clone())
+		cause = Some(&c.Clone())
 	}
 
 	return Failure{kind: e.kind, message: e.message.Clone(), cause: cause}
@@ -135,7 +135,7 @@ func incompleteError() Failure {
 
 // streamError returns the error of a read that failed, keeping it.
 func streamError(cause io.Error) Failure {
-	return Failure{kind: Stream, message: cause.Error(), cause: Some(cause)}
+	return Failure{kind: Stream, message: cause.Error(), cause: Some(&cause)}
 }
 
 // failureOf returns the Failure of a kind with the message given, and

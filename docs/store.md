@@ -1,248 +1,172 @@
 # How the store works
 
-`larder/store` is the keyspace: every key the server keeps, with its value, its expiry and, for a sorted set, its members. A program embeds it when it wants the store without the network. This page shows its parts, how they connect, and what each command touches; [design.md](design.md) has the rest of Larder.
+The store is the part of Larder that holds the data: every key, its value and its expiry. It is the package `larder/store`, and a program can use it without the server. This page explains how it finds, writes and removes a key, and why it is built that way. [design.md](design.md) covers the rest of Larder.
 
-## The parts
+## The idea
+
+Three choices explain most of the store:
+
+- **Many small stores, not one big one.** The keys are divided among 64 **shards**, each with its own lock, so two cores rarely wait for each other.
+- **Keys and values are packed together.** They lie one after another in large pieces of memory, with nothing wasted between them.
+- **A key pays only for what it uses.** Few keys have an expiry or hold a sorted set, so those live in maps of their own.
 
 ```mermaid
 flowchart TD
-    Store["Store<br/>a handle every task clones"]
-    Shards["shards, 64 by default<br/>each behind its own reader-writer lock"]
-    Shard["shard"]
-    Table["table<br/>every key of the shard"]
-    Deadlines["deadlines<br/>map: key → expiry<br/>only the keys that have one"]
-    Sets["sets<br/>map: key → SortedSet<br/>only the keys that hold one"]
-    Index["index<br/>8 control bytes a group<br/>+ a 4-byte handle a slot"]
-    Blocks["block store<br/>64 KiB chunks<br/>+ a list of large blocks"]
-    SortedSet["SortedSet"]
-    Members["member store<br/>its own index and block store"]
-    Tree["tree<br/>B-tree of (score, member id)<br/>each node counts its items"]
-
-    Store --> Shards --> Shard
-    Shard --> Table
-    Shard --> Deadlines
-    Shard --> Sets
-    Table --> Index
-    Table --> Blocks
-    Index -- "a slot's handle is its block's location" --> Blocks
-    Sets --> SortedSet
-    SortedSet --> Members
-    SortedSet --> Tree
-    Tree -- "an item names its member by id" --> Members
+    Store["Store"] --> Shard["shard, 64 of them<br/>each with its own lock"]
+    Shard --> Index["index<br/>where each key is"]
+    Shard --> Blocks["blocks<br/>the keys and their values"]
+    Shard --> Deadlines["deadlines<br/>only the keys that expire"]
+    Shard --> Sets["sorted sets<br/>only the keys that hold one"]
+    Index -- "location" --> Blocks
 ```
 
-- **`Store`** is a handle: a clone is the same store, and it can be sent to another task. It holds the shards, 64 by default and always a power of two up to 4096, the seed every key is hashed with, and the clock expiries are read against.
-- **A shard** is one lock's worth of the keyspace. Its **table** holds every key, a string's value in the key's own block. Two maps hold what few keys need: the **deadlines** of the keys that expire, and the **sorted sets**, whose blocks hold the key alone.
-- **A table** is an **index**, which finds a key's slot, and a **block store**, which holds the key's bytes and its value's packed one after another.
-- **A sorted set** is a **member store**, built like a table, which finds a member by its bytes, and a **tree**, which keeps the members in order of score and counts them, for ranks.
+The words used below:
+
+| Word | Meaning | In the code |
+|---|---|---|
+| **shard** | one part of the keys, with its own lock | `shard` in `shard.snello` |
+| **block** | one key and its value, packed | the bytes `writeBlock` writes, in `blocks.snello` |
+| **chunk** | 64 KiB of memory, filled with blocks from start to end | one of `blockStore.chunks` |
+| **location** | where a block is: the number of its chunk and its place in it, in 4 bytes | the `u32` that `allocate` returns |
+| **index** | the table that gives a key's location | `index` in `index.snello` |
+| **slot** | one place in the index: a location and a tag | the same place in `index.handles` and `index.control` |
+| **tag** | 7 bits of the key's hash, kept in 1 byte beside the location | a byte of `index.control` |
+
+The code calls a slot's 4 bytes a *handle* and not a location, because a sorted set uses the same index to hold its members' ids.
 
 ## Finding a key
 
-A key is hashed once, with `hash/maphash` under the store's seed, a 64-bit hash drawn when the store is made, so that no client can choose keys that collide. Each part of the hash has one job:
+1. **Hash the key**, once. The last bits of the hash choose the shard, the middle ones where to look in its index, and the first seven are the tag.
+2. **Take the shard's lock.**
+3. **Compare tags.** The index is read eight slots at a time, and the eight tags are compared at once.
+4. **Compare the key.** A slot with the right tag gives a location, and the key in that block is compared with the one looked for. A wrong key has the same tag only once in 128 times.
+5. **Go on or stop.** If the eight slots hold no match and one of them is empty, the key is not there. Otherwise the next eight are read.
+
+The hash uses a random seed drawn when the store is made, so a client cannot choose keys that all land in the same place.
+
+The index follows the design known as the Swiss table. It grows before it is seven eighths full.
+
+## What a block looks like
+
+A block is one key and its value, written as plain bytes with nothing between them. After `SET name ana`, the block is these 10 bytes:
 
 ```
- 63        57 56                         16 15                0
-+------------+-----------------------------+-------------------+
-|  tag (7)   |  group: log2 of the index's |  shard: log2 of   |
-|            |  groups, from bit 16 up     |  the shards, ≤ 12 |
-+------------+-----------------------------+-------------------+
++-------+------------+--------------+---------------+-----------+
+| flags | key length | value length | key           | value     |
+|   0   |     4      |      3       | n  a  m  e    | a  n  a   |
++-------+------------+--------------+---------------+-----------+
+  1 byte    1 byte       1 byte         4 bytes        3 bytes
 ```
 
-```mermaid
-flowchart LR
-    A["key"] --> B["hash<br/>maphash, store's seed"]
-    B --> C["shard<br/>low bits"]
-    C --> D["take the shard's lock"]
-    D --> E["read the group's<br/>8 control bytes as one word"]
-    E --> F{"a byte equal<br/>to the tag?"}
-    F -- yes --> G["handle of that slot<br/>→ the block"]
-    G --> H{"block's key<br/>equal?"}
-    H -- yes --> I["found: flags, key, value"]
-    H -- no --> F
-    F -- "none, and the group<br/>has an empty slot" --> J["not held"]
-    F -- "none, and no empty slot<br/>in the group" --> K["next group,<br/>triangular order"] --> E
-```
+- **The flags** say whether the block is dead, whether the key has an expiry, and whether it holds a sorted set. A sorted set's block has no value: the set is in the shard's map.
+- **The lengths** say where the key and the value end. Each takes 1 byte up to 127, and more bytes only when it is longer.
 
-A lookup costs three reads of memory that depend on each other: the group's control bytes, the slot's handle, and the block. A tag matches one key in 128 by chance, so a key is compared, in its block, almost only where it is the one looked for. The groups are probed in triangular order, which reaches every group.
-
-**A control byte** is `0xFF` for an empty slot, `0x80` for one whose key was taken out, and the key's tag, below `0x80`, for a full one. The index grows to twice its slots before it is seven eighths full, full and taken-out slots counted, and is rebuilt at its size instead when taken-out slots fill a quarter of it or more.
-
-**A handle** is a block's location in 32 bits:
+A chunk is blocks, one after another. A location is the number of the chunk and the place where the block starts:
 
 ```
- 31  30                      16 15                     0
-+---+---------------------------+-----------------------+
-| 0 |  chunk number             |  offset in the chunk  |    a small block
-+---+---------------------------+-----------------------+
-| 1 |  place in the list of large blocks                |    a large block
-+---+---------------------------------------------------+
+chunk 7
++-----------+-----------------+--------+------------------------+
+| name, ana | city, Lyon      | (dead) | free ...               |
++-----------+-----------------+--------+------------------------+
+^           ^
+place 0     place 10
 ```
 
-**A block** is a key and its value, in exactly the bytes they take:
+Here the location of `city` is chunk 7, place 10.
 
-```
-+-------+------------+--------------+-----------+-------------+
-| flags | key length | value length | key bytes | value bytes |
-| 1 B   | varint     | varint       |           |             |
-+-------+------------+--------------+-----------+-------------+
-  flags: 1 dead, 2 holds a sorted set, 4 has an expiry
-```
+### What a key costs
 
-A key of 10 bytes with a 32-byte value takes a block of 45 bytes and a slot of 5, a control byte and a handle. With the index's empty slots and the chunks' unused room, a key with a 32-byte value costs 58 bytes at ten million keys, as [benchmarks.md](benchmarks.md) measured it.
+A key of 10 bytes with a value of 32 takes a block of 45 bytes and a slot of 5. With the empty slots and the room left in chunks, a key with a 32-byte value costs about 59 bytes in a store of ten million ([benchmarks.md](benchmarks.md)).
+
+An earlier version kept a pointer and lengths in each slot. A slot took 55 of the 103 bytes a key cost, which is why a slot now holds only a location and a tag.
 
 ## Writing a key
 
-```mermaid
-flowchart TD
-    S["SET key value"] --> F{"key held?"}
-    F -- no --> N["new block at the end of the<br/>chunk being filled, or a large block;<br/>its handle into a free slot"]
-    F -- yes --> L{"new value the<br/>old one's length?"}
-    L -- yes --> O["written over in place"]
-    L -- no --> M["new block; the old one<br/>marked dead where it lies"]
-    N --> C["compaction step:<br/>move up to 4 live blocks<br/>of the oldest queued chunk"]
-    M --> C
-```
+- **A new key** gets a block at the end of the chunk being filled, and a slot.
+- **A new value of the same length** is written over the old one.
+- **A new value of another length** gets a new block. The old block is marked dead and stays where it is.
+- **A deleted key** has its block marked dead and its slot freed.
 
-A block that is replaced or taken out stays where it lies, marked dead, and its chunk counts the live bytes it still holds. The chunks go through these states:
+A block larger than 4 KiB gets memory of its own, which is given back as soon as the block dies.
 
-```mermaid
-stateDiagram-v2
-    [*] --> Filling: opened when the current chunk has no room
-    Filling --> Full: next block does not fit
-    Full --> Queued: below half its bytes live
-    Queued --> Compacting: first in the queue
-    Compacting --> Free: no live block left
-    Free --> Filling: reused for a new chunk
-```
+### Getting memory back
 
-Each write that adds, moves or frees a block moves up to 4 live blocks out of the first queued chunk, looking at no more than 64 blocks, to the chunk being filled, and points their slots at their new places; a value written over in place, and a change of a key's flags, move nothing. So the memory of keys taken out comes back a few blocks a write, with no pause. A block larger than a sixteenth of a chunk, 4 KiB, is a block of its own in the list of large blocks, freed when it dies.
+Dead blocks leave holes. When less than half of a chunk is still in use, the chunk waits in a queue to be emptied: its live blocks are moved to the chunk being filled, and its memory is used again.
 
-A block store's first chunk starts small and doubles each time it runs out, so a sorted set of a few members takes a few bytes; once it reaches 64 KiB, each next chunk opens whole, since every chunk grown by doubling left the buffers it outgrew behind, a byte a key at ten million keys.
+This is done a little at a time. Each write that adds, moves or removes a block moves at most 4 others, so no write waits long. Emptying whole chunks at once would hold the shard's lock and stop every client that needs it.
 
 ## Expiry
 
-A key with an expiry has the expiring flag in its block and an entry in its shard's deadlines map, its deadline in milliseconds of the store's monotonic clock; a key without one pays nothing. Every read checks the deadline of a key that has the flag, against the store's monotonic clock, so a key past its expiry is gone for every read at once, and taken out by the next write to it.
+A key that expires has its deadline in its shard's map of deadlines. It leaves memory in one of two ways:
 
-`Sweep` takes out the keys nobody reads again, walking each shard's deadlines from where it last stopped:
+- **When it is used.** Every command checks the deadline, so an expired key is gone for everyone at the same moment. The next write to it removes it.
+- **When nobody uses it.** Ten times a second the server calls `Sweep`, which looks at 20 keys with a deadline in each shard and removes the expired ones. If more than a quarter had expired it looks at 20 more, up to 16 times, so it never holds a lock for long.
 
-```mermaid
-flowchart LR
-    A["next 20 keys with an expiry"] --> B["take out those past it"]
-    B --> C{"more than a quarter<br/>were past?"}
-    C -- "yes, under 16 rounds" --> A
-    C -- "no, or 16 rounds done" --> D["next shard"]
-```
-
-It never holds a shard's lock for long. The server calls it ten times a second.
+Deadlines are measured on a clock that only moves forward, so changing the machine's time expires nothing.
 
 ## Sorted sets
 
+A sorted set must answer two questions quickly: what is this member's score, and which members come first? It has a part for each:
+
 ```mermaid
-flowchart TD
-    Set["SortedSet"] --> MS["member store"]
-    Set --> T["tree"]
-    MS --> IDX["index: member bytes → id"]
-    MS --> DATA["block store<br/>a block a member:<br/>member bytes, score (8 B), id (4 B)"]
-    MS --> LOC["locations: id → block location"]
-    T --> NODES["nodes, one slice<br/>up to 31 items a node,<br/>children named by place"]
-    NODES --> ITEM["item: score, id<br/>ordered by score, then member bytes"]
-    ITEM -- id --> LOC
-    IDX -- id --> LOC
+flowchart LR
+    Name["a member's name"] --> Index["index"]
+    Index -- "id" --> Members["members<br/>name and score, packed in blocks"]
+    Tree["tree<br/>in order of score"] -- "id" --> Members
 ```
 
-- **A member is kept once**, in a block of the set's own block store, with its score and its id beside it. Its **id** is its place in the slice of locations, which stays its id while it is a member and goes to the next member once it is taken out.
-- **The index** finds a member's id by its bytes, for `ZSCORE`, `ZADD` and `ZREM`; it is the same design as a shard's index, hashed under the set's own seed.
-- **The tree** orders the members by score, and by their bytes for equal scores, as Redis orders them; a score that is no number is refused. Its items are a score and an id, sixteen bytes, its comparisons reading a member's bytes through its id. Each node counts the items under it, so a rank, and where a range by rank starts, take time logarithmic in the set's size, the range then walked one member a step. Its minimum degree is 16: a node holds up to 31 items, a few cache lines, and a set of a million members is four levels deep.
-- **When a block moves** in a compaction, its id, read from the block's end, points the locations slice at its new place; neither the index nor the tree changes.
+- **The members** are kept in blocks, as keys are, and found by an index of the same design. Each has a number, its **id**.
+- **The tree** keeps the ids in order of score, and by name for equal scores, as Redis does. It is a B-tree: each node holds up to 31 members, so a set of a million is at most five levels deep.
+- **Each node counts the members below it,** so a member's rank is found by adding a few counts on the way down, not by walking the set.
 
-A sorted set's key is a block in the shard's table with the sorted flag and no value; the set itself is in the shard's map of sets.
+The tree holds ids and not names, so a name is kept once. Keeping it in both parts made a large set take more than twice the memory.
 
-The tree's nodes live in one slice and name their children by place, freed places kept for the next node, so a set is a handful of allocations and no pointers. A node that merges away gives back its items' memory at once, and its place in the slice waits for the next node. Insertion splits a full node on the way down, and removal gives each node it enters an item more than the least, from a sibling or by merging with one, so both are one walk down and never back up; a range is a walk with a stack of places. No walk recurses.
+A set that shrinks keeps some memory of its largest size until it is emptied, which removes its key.
 
-## Kinds of value
+## Locks
 
-A key holds a string, an integer kept as a string as Redis keeps it, or a sorted set. A call on a key of another kind fails with `WrongKind`, which the server answers `WRONGTYPE Operation against a key holding the wrong kind of value`, as Redis does.
-
-- `Get(key, read)` lends the value to `read` with nothing copied: the server's function writes it into the reply, and a program's copies what it keeps.
-- `ChangeSorted(key, create, change)` lends a sorted set for changing, under the write lock, so that a `ZADD` of many members is one step for every other task and copies no member it does not keep; `create` says whether a missing key is lent as an empty set, so that a `ZREM` or a `ZADD XX` of a missing key makes no key, and a set left empty takes its key out.
-- `Expire(key, d, options)` takes Redis's conditions as `ExpireOptions`, `IfNone`, `IfSet`, `IfLater` and `IfSooner`, each that is set holding, so that `XX` with `GT` or `LT` is one call; a key with no expiry is never later and always sooner, as Redis counts it.
-
-## Who takes which lock
+A command holds one shard's lock at a time. Readers share a lock; a writer has it alone.
 
 | Call | Lock |
 |---|---|
 | `Get`, `Length`, `Exists`, `KindOf`, `Remaining`, `ReadSorted` | the key's shard, for reading |
 | `Set`, `GetDelete`, `Append`, `Increment`, `Delete`, `Expire`, `Persist`, `ChangeSorted` | the key's shard, for writing |
-| `Sweep`, `Clear` | each shard in turn, for writing |
 | `Size` | each shard in turn, for reading |
-| `PrefetchBucket`, `PrefetchEntry` | the key's shard, for reading, only if no task holds it for writing or waits to; skipped otherwise |
+| `Sweep`, `Clear` | each shard in turn, for writing |
 
-A command takes one shard's lock at a time. A value or a sorted set is lent to a function under the lock, `Get(key, read)` and `ReadSorted(key, read)`, and cannot outlive the call: the compiler refuses a function that keeps it. The function must not call the store, since a task waiting for a lock it holds stops.
+`Get`, `ReadSorted` and `ChangeSorted` do not copy. They take a function and lend it the value while the lock is held:
+
+- **The value cannot be kept** after the function returns. The compiler refuses a program that tries.
+- **The function must not call the store.** It would wait for a lock its own task holds, and the program would panic.
 
 ## Prefetching a batch
 
-A lookup's three reads of memory wait on each other, about a hundred nanoseconds each when the keys outgrow the caches. Commands pipelined by a client arrive together, so the server starts all their reads before it runs the first command:
+When the keys do not fit in the processor's caches, finding one means waiting for memory, about a tenth of a microsecond each time. A client that sends many commands together lets the store do that waiting for all of them at once.
 
-```mermaid
-sequenceDiagram
-    participant C as connection
-    participant S as server's Batch
-    participant K as store
-    participant M as memory
-    C->>S: a batch of commands read
-    loop every command with a key
-        S->>K: PrefetchBucket(key)
-        K-->>M: start loading the group's control bytes and handles
-    end
-    loop every command with a key
-        S->>K: PrefetchEntry(key)
-        K-->>M: start loading the block of the first matching slot
-    end
-    C->>C: run the commands, their memory now in the caches
-```
+Before it runs a batch, the server asks the processor to start loading, for every key, first its slots with `PrefetchBucket` and then its block with `PrefetchEntry`. By the time the commands run, their memory has arrived. Valkey does the same.
 
-`PrefetchBucket` needs only the key's hash; `PrefetchEntry` reads the group the first pass loaded and asks for the block. Neither waits for memory or changes anything. A command with no key, such as `PUBLISH` or `ECHO`, asks for nothing; the server knows which argument is a command's key from its table of commands, the place of the first key the store holds for it, and looks a run of the same command up once. A batch of one command asks for nothing, since there is nothing to overlap. The hook is the framework's: `Handler.Batch` is given each batch before its first command is served.
+These calls are only hints. They change nothing, and they skip a shard that is being written, since a hint is not worth a wait.
 
-Measured against the same server without it, both built with Snello 0.1.0-rc.2, 16-byte keys and 3-byte values over a million keys, `redis-benchmark -r 1000000 -P 512 -c 128`:
-
-| | Without | With prefetch |
+| One core | Without | With |
 |---|---|---|
-| `SET`, one core | 2.15M a second | 3.74M a second |
-| `GET`, one core | 2.50M a second | 4.17M a second |
-| `SET`, two cores | 4.49M a second | at least 5.83M a second |
-| `GET`, two cores | 5.20M a second | at least 6.54M a second |
+| `SET` | 2.15M a second | 3.74M a second |
+| `GET` | 2.50M a second | 4.17M a second |
 
-On two cores the client was near its limit, so those figures are the least the server answers. Commands sent one at a time, `ZADD` and `ZSCORE` on one key, and `PUBLISH` run as fast with it as without, within the spread between runs, which for commands sent one at a time is about a tenth: a batch of one command, or of one key repeated, has no waits to overlap. Each figure is the median of three runs, the two servers run in turn on the same machine: an Apple M1, 4 performance and 4 efficiency cores, 16 GB, macOS 27.2.1, in Docker 29.10.2's Linux VM (kernel 7.0.14), Debian 13's clang 19.1.7, `redis-benchmark` 8.0.2.
+Commands sent one at a time gain nothing, since there is nothing to wait for together. *Median of three runs on an Apple M1 with 16 GB, in Docker on macOS 27.2.1, Larder built with Snello 0.1.0-rc.2; `redis-benchmark` 8.0.2 with `-r 1000000 -P 512 -c 128`.*
 
-## Where each part is
+## Where to find it in the code
 
 | File | Holds |
 |---|---|
-| `store.snello` | `Store`, its shards and its clock |
-| `shard.snello` | a shard: its table, its deadlines and sets, and `Sweep`'s walk |
-| `table.snello` | a table: its index and its block store together |
-| `index.snello` | the index: control bytes, handles, probing and growth |
-| `blocks.snello` | the block store: chunks, large blocks, freeing and compaction |
-| `strings.snello` | `Get`, `Set` and the commands on a string |
-| `keys.snello` | the commands on any key: `Delete`, `Exists`, `Expire`, `KindOf` |
-| `sorted.snello` | `SortedSet` and the store's sorted-set calls |
-| `members.snello` | a sorted set's member store |
-| `tree.snello` | a sorted set's tree that counts its items |
+| `store.snello` | `Store`: the shards, `Size`, `Clear`, `Sweep` |
+| `shard.snello` | one shard: its table, deadlines and sorted sets |
+| `table.snello` | the index and the blocks of a shard, together |
+| `index.snello` | the index: tags, slots and growth |
+| `blocks.snello` | the blocks and chunks, and getting memory back |
+| `strings.snello` | `Get`, `Set` and the other calls on strings |
+| `keys.snello` | `Delete`, `Exists`, `Expire` and the other calls on any key |
+| `sorted.snello` | `SortedSet`, `ReadSorted` and `ChangeSorted` |
+| `members.snello` | the members of a sorted set |
+| `tree.snello` | the tree of a sorted set |
 | `prefetch.snello` | `PrefetchBucket` and `PrefetchEntry` |
-| `failure.snello` | `Failure`, the store's refusals, in Redis's words |
-
-## Why it is built this way
-
-**Shards.** The spike that came before Larder, a Snello server answering `SET` and `GET` from many connections, lost its throughput to one lock over the keyspace. Shards, each under its own lock, let connections on different cores rarely meet; a key's shard comes from the hash its table uses, so a key is hashed once a command.
-
-**A table of Larder's own.** A slot that held a slice, 24 bytes for the block's pointer, length and capacity, and 8 more for the key's length and kind, made the slots 55 bytes of the 103 a key cost at ten million keys, the whole of the distance to Valkey's 96. A slot is now a control byte and a 4-byte location, in the Swiss table's design, and the key and its value are packed into the shard's own block store, as memcached's slabs and Garnet's log pack theirs, with no allocator's size class to round up to.
-
-**Compaction a few blocks at a time.** Freeing a block where it lies and moving a few live ones per write returns memory without the pause a whole rebuild under the shard's lock would cause. A value written over one of its own length is written in place, so a key written again and again leaves nothing behind.
-
-**What a slot does not hold.** Deadlines and sorted sets are few, so each lives in a map of its own and a slot pays nothing for them.
-
-**Expiry.** Checking a deadline on every read makes a key past it gone at once; the incremental sweep, Redis's active expiry, takes out the keys nobody reads again without holding a lock for long.
-
-**Sorted sets.** Redis and Valkey order a sorted set by a skip list; Dragonfly measured its B+ tree at 2 to 3 bytes of overhead per entry against the skip list's 37, since a node holds many entries. Snello's `btree` keeps order and no counts, so the store has its own tree, which counts, for ranks. A tree that held each member's bytes in its items, beside a map from member to score, kept every member twice, as Snello's maps hold their own keys, where Redis 7 shares one string between its two: a set of 865K members took 154 MiB against Valkey's 84; kept once, it takes 66 MiB. A set that shrank keeps the slice of nodes of its largest size, a few bytes for each member it once had, as its index keeps its slots, until it is emptied and its key goes: giving it back would mean rebuilding the tree under the shard's lock.
-
-**Prefetching.** Valkey 8.0's memory access amortization starts the reads of a pipelined batch's keys before it runs the batch; the store's two calls are the stages of that design, the bucket and the entry, and `simd.Prefetch` is the processor's instruction. A prefetch takes the shard's lock only if it is free, since a hint is not worth a wait.
+| `failure.snello` | the errors, in Redis's words |

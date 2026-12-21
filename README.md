@@ -53,17 +53,17 @@ Strings, integers, expiry, sorted sets, and publish and subscribe are there, wit
 
 ## Speed
 
-Against Valkey 9.1 on one machine, four cores, the same clients:
+Against Valkey 9.2.2 on one machine, four cores, the same clients:
 
-| | Larder | Valkey 9.1 |
+| | Larder | Valkey 9.2.2 |
 |---|---|---|
-| `SET` | 5.6M a second | 2.7M a second, four I/O threads |
-| `GET` | 6.3M a second | 3.8M a second, four I/O threads |
-| `PUBLISH` to 50 subscribers | 443K a second | 156K a second |
-| Memory of a key with a 32-byte value | 58 bytes | 80 bytes |
-| Memory of an idle connection | 9.4 KB | 3.7 KB |
+| `SET` | 7.0M a second | 2.6M a second, four I/O threads |
+| `GET` | 11.0M a second | 4.1M a second, four I/O threads |
+| `PUBLISH` to 50 subscribers | 444K a second | 152K a second |
+| Memory of a key with a 32-byte value | 59 bytes | 80 bytes |
+| Memory of an idle connection | 9.5 KB | 3.7 KB |
 
-On one core, Valkey's `GET` is ahead. [Benchmarks](docs/benchmarks.md) has every row, those Larder loses first.
+Valkey is ahead at adding to a sorted set, and holds an idle connection in less memory. [Benchmarks](docs/benchmarks.md) has every row, those Larder loses first.
 
 ## Build from source
 
